@@ -35,15 +35,23 @@ logger = logging.getLogger(__name__)
 
 ALERT_CHAT_IDS = set()
 
-# ---------- DATA FETCHING ----------
+# ---------- DATA FETCHING (multi-source with fallback) ----------
 
-def fetch_klines(symbol: str, interval: str, limit: int = 200) -> pd.DataFrame:
+import time as _time
+
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+# Priority order of data sources
+SOURCES = ["binance", "coinbase", "kraken"]
+_active_source = None  # set after first success; avoids retrying dead sources
+
+
+def _binance_klines(symbol, interval, limit):
     url = "https://api.binance.com/api/v3/klines"
     params = {"symbol": symbol, "interval": interval, "limit": limit}
-    r = requests.get(url, params=params, timeout=10)
+    r = requests.get(url, params=params, timeout=8, headers=HEADERS)
     r.raise_for_status()
-    data = r.json()
-    df = pd.DataFrame(data, columns=[
+    df = pd.DataFrame(r.json(), columns=[
         "open_time", "open", "high", "low", "close", "volume",
         "close_time", "qav", "trades", "tbb", "tbq", "ignore"
     ])
@@ -52,11 +60,120 @@ def fetch_klines(symbol: str, interval: str, limit: int = 200) -> pd.DataFrame:
     return df
 
 
-def get_current_price(symbol: str) -> float:
+def _binance_price(symbol):
     url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}"
-    r = requests.get(url, timeout=10)
+    r = requests.get(url, timeout=8, headers=HEADERS)
     r.raise_for_status()
     return float(r.json()["price"])
+
+
+def _coinbase_klines(symbol, interval, limit):
+    # Coinbase candles: 300 = 5min granularity, 60 = 1min
+    gran = {"5m": 300, "1m": 60}[interval]
+    product = "BTC-USD"
+    url = (
+        f"https://api.exchange.coinbase.com/products/{product}/candles"
+        f"?granularity={gran}"
+    )
+    r = requests.get(url, timeout=8, headers=HEADERS)
+    r.raise_for_status()
+    # Coinbase returns newest FIRST — reverse it
+    data = list(reversed(r.json()))[-limit:]
+    df = pd.DataFrame(data, columns=["time", "low", "high", "open", "close", "volume"])
+    return df
+
+
+def _coinbase_price(symbol):
+    url = "https://api.exchange.coinbase.com/products/BTC-USD/ticker"
+    r = requests.get(url, timeout=8, headers=HEADERS)
+    r.raise_for_status()
+    return float(r.json()["price"])
+
+
+def _kraken_klines(symbol, interval, limit):
+    gran = {"5m": 5, "1m": 1}[interval]
+    url = "https://api.kraken.com/0/public/OHLC"
+    params = {"pair": "XBTUSD", "interval": gran}
+    r = requests.get(url, params=params, timeout=8, headers=HEADERS)
+    r.raise_for_status()
+    result = r.json()["result"]
+    key = [k for k in result if k != "last"][0]
+    data = result[key][-limit:]
+    df = pd.DataFrame(
+        data, columns=["time", "open", "high", "low", "close", "vwap", "volume", "count"]
+    )
+    for col in ("open", "high", "low", "close"):
+        df[col] = df[col].astype(float)
+    return df
+
+
+def _kraken_price(symbol):
+    url = "https://api.kraken.com/0/public/Ticker?pair=XBTUSD"
+    r = requests.get(url, timeout=8, headers=HEADERS)
+    r.raise_for_status()
+    result = r.json()["result"]
+    key = list(result.keys())[0]
+    return float(result[key]["c"][0])
+
+
+_SOLVERS = {
+    "binance":   (_binance_klines, _binance_price),
+    "coinbase": (_coinbase_klines, _coinbase_price),
+    "kraken":    (_kraken_klines, _kraken_price),
+}
+
+
+def _get(source, kind, symbol, interval, limit, retries=2):
+    """Try a source with retries. kind = 'klines' or 'price'."""
+    fn = _SOLVERS[source][0] if kind == "klines" else _SOLVERS[source][1]
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            return fn(symbol, interval, limit) if kind == "klines" else fn(symbol)
+        except Exception as e:
+            last_err = e
+            logger.warning(f"{source} {kind} attempt {attempt+1} failed: {e}")
+            _time.sleep(1 if kind == "price" else 0.5)
+    raise last_err
+
+
+def fetch_klines(symbol, interval, limit=200):
+    global _active_source
+    order = ([_active_source] if _active_source else []) + [
+        s for s in SOURCES if s != _active_source
+    ]
+    last_err = None
+    for source in order:
+        try:
+            df = _get(source, "klines", symbol, interval, limit, retries=1)
+            if _active_source != source:
+                logger.info(f"Data source switched to: {source}")
+            _active_source = source
+            return df
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"All data sources failed for klines: {last_err}")
+
+
+def get_current_price(symbol):
+    global _active_source
+    order = ([_active_source] if _active_source else []) + [
+        s for s in SOURCES if s != _active_source
+    ]
+    last_err = None
+    for source in order:
+        try:
+            price = _get(source, "price", symbol, None, None, retries=1)
+            if _active_source != source:
+                logger.info(f"Price source switched to: {source}")
+            _active_source = source
+            return price
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"All data sources failed for price: {last_err}")
+
+
+
 
 
 # ---------- SHARED SNAPSHOT FOR POLYMARKET ----------

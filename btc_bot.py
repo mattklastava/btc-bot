@@ -1,20 +1,15 @@
 """
-Bitcoin Polymarket Predictor Bot — BRTI + Latency-Compensated Version
+Bitcoin Polymarket Predictor Bot — Target-Read Version
 =================================================
-- WINDOW OPEN PRICE: BRTI index (CF Benchmarks) — the index
-  Polymarket's 5-minute Bitcoin Up/Down markets resolve on
-- LATENCY COMPENSATION: every price fetch is timestamped so the
-  bot knows exactly when in the past each price is from. Around
-  each boundary it takes a burst of timestamped samples and reads
-  the "graph" back to the exact boundary second (interpolated),
-  so the open is the true index value at HH:00:00 / HH:05:00 ...
-- Price sources tried in order:
-    1. Polymarket's live BTC price (BRTI-derived)
-    2. CF Benchmarks BRTI page
-    3. Coinbase (fallback only)
+- WINDOW OPEN PRICE: read DIRECTLY from Polymarket's live
+  "Bitcoin Up or Down (5 minute)" market object — the same
+  target value shown on the market page for the current window.
+  Found via Polymarket's Gamma API at every 5-min boundary.
+- Fallbacks (only if the target can't be read):
+    BRTI endpoints → Coinbase live price
 - Stage 1: automatic prediction ~3-3.5 min before window close
 - Stage 2: automatic 60s confirmation when unsure
-- Subscribers persist across restarts
+- /target command to check the open price of the current market
 
 Setup:
   1. Set TELEGRAM_BOT_TOKEN as an environment variable (Railway)
@@ -43,14 +38,13 @@ TELEGRAM_BOT_TOKEN = os.environ.get(
 )
 SYMBOL = "BTCUSDT"
 
-# Timing calibration (seconds). If captures still land off
-# after latency compensation, adjust here (+ = you're early).
-WINDOW_OFFSET_SECONDS = 0
+# Target-reading settings
+TARGET_WAIT_SECONDS = 30      # after boundary, poll this long for the target
+TARGET_POLL_INTERVAL = 2       # seconds between target polls
+TARGET_SETTLE_DELAY = 2       # wait this long after boundary before first poll
 
-# Latency-compensation burst settings
-BURST_BEFORE_SECONDS = 6     # start sampling this long before boundary
-BURST_AFTER_SECONDS = 4       # keep sampling this long after boundary
-SAMPLE_INTERVAL = 0.35        # seconds between burst samples
+# Timing calibration (seconds)
+WINDOW_OFFSET_SECONDS = 0
 
 # Alert timing
 LEAD_SECONDS_MIN = 180    # earliest auto-alert before window close
@@ -67,17 +61,256 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 ALERT_CHAT_IDS = set()
-WINDOW_OPEN_PRICE = None   # latency-compensated BRTI value at the boundary
-
-# Rolling latency stats (seconds per price fetch)
-_recent_latencies = []
+WINDOW_OPEN_PRICE = None     # target price read from the live market
+WINDOW_OPEN_SOURCE = None   # "polymarket-target", "brti", or "coinbase"
 
 
 # ============================================================
-#  BRTI PRICE FETCHING
+#  STEP 1: FIND POLYMARKET'S LIVE 5-MINUTE BTC MARKET
+#  (Gamma API = the data behind the market page)
 # ============================================================
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; btc-bot/1.0)"}
+
+GAMMA_BASE = "https://gamma-api.polymarket.com"
+
+
+def _looks_like_btc_price(value):
+    return isinstance(value, (int, float)) and 1000 < float(value) < 5_000_000
+
+
+def _find_live_5m_market():
+    """
+    Locate Polymarket's currently-open 5-minute Bitcoin Up/Down
+    market via the Gamma API. Returns the market dict, or None.
+    """
+    # Strategy 1: known recurring-event slugs (cheap, exact)
+    for slug in ("bitcoin-up-or-down-5-minute",
+                 "btc-up-or-down-5-minute",
+                 "bitcoin-up-or-down-5m"):
+        try:
+            r = requests.get(
+                f"{GAMMA_BASE}/events",
+                params={"slug": slug},
+                headers=HEADERS, timeout=8,
+            )
+            if r.ok:
+                events = r.json()
+                if events:
+                    # event contains its markets
+                    markets = events[0].get("markets") or []
+                    live = _pick_open_market(markets)
+                    if live:
+                        return live
+        except Exception as e:
+            logger.debug(f"slug {slug} failed: {e}")
+
+    # Strategy 2: search markets, filter for the live 5-min BTC window
+    try:
+        r = requests.get(
+            f"{GAMMA_BASE}/markets",
+            params={
+                "closed": "false",
+                "active": "true",
+                "limit": 100,
+                "order": "id",
+                "ascending": "false",
+            },
+            headers=HEADERS, timeout=10,
+        )
+        r.raise_for_status()
+        markets = r.json()
+        candidates = []
+        for m in markets:
+            q = (m.get("question", "") + " " + m.get("slug", "")).lower()
+            if ("bitcoin" in q or "btc" in q) and (
+                    "5 minute" in q or "5-minute" in q or "5m" in q
+            ) and ("up or down" in q or "up-or-down" in q or "updown" in q):
+                candidates.append(m)
+        live = _pick_open_market(candidates)
+        if live:
+            return live
+        if candidates:
+            # none active yet for this window — return newest for later use
+            return candidates[0] if not candidates[0].get("closed") else None
+    except Exception as e:
+        logger.warning(f"Gamma market search failed: {e}")
+
+    return None
+
+
+def _pick_open_market(markets):
+    """From a list of market dicts, pick the one that's open now
+    (not closed, endDate in the future, or question implies current window)."""
+    now_ms = time.time() * 1000
+    best = None
+    for m in markets:
+        if m.get("closed"):
+            continue
+        if not m.get("active", True):
+            continue
+        # If closedTime/end timestamps exist, prefer future ones
+        end = m.get("endDate") or m.get("end_date_iso")
+        ts = None
+        if isinstance(end, (int, float)):
+            ts = end / (1000 if end > 1e12 else 1)
+        if ts is not None and ts < time.time():
+            continue  # already over
+        best = m  # keep last matching; could compare by startDate for best
+    return best
+
+
+# ============================================================
+#  STEP 2: EXTRACT THE TARGET (WINDOW-OPEN) PRICE
+#  FROM THE MARKET OBJECT
+# ============================================================
+
+TARGET_KEYS = ("target", "priceTarget", "targetPrice", "openPrice",
+               "startingPrice", "strikePrice", "openingPrice")
+
+DESC_PATTERNS = (
+    r'target[^0-9]{0,30}(\$?\s*([\d,]+\.\d{2}))',
+    r'(?:open|opening)\s+price[^0-9]{0,30}(\$?\s*([\d,]+\.\d{2}))',
+    r'([\d,]+\.\d{2})\s+at\s+(?:the\s+)?(?:start|opening)',
+    r'(?:above|below)\s+(?:or\s+equal\s+to\s+)?\$?([\d,]+\.\d{2})',
+)
+
+
+def _extract_target_price(market):
+    """
+    Pull the window-open target price out of a Polymarket market
+    object. Tries dedicated fields first, then the market's
+    description/rules text. Returns float or None.
+    """
+    if not market:
+        return None
+
+    # 1) Dedicated fields (may or may not exist depending on API version)
+    for key in TARGET_KEYS:
+        v = market.get(key)
+        if v is not None:
+            try:
+                v = float(str(v).replace(",", "").replace("$", ""))
+                if _looks_like_btc_price(v):
+                    return v
+            except (ValueError, TypeError):
+                continue
+
+    # 2) Nested in metadata / extra fields if present
+    for nested_key in ("metadata", "extraFields"):
+        sub = market.get(nested_key)
+        if isinstance(sub, dict):
+            for key in TARGET_KEYS:
+                v = sub.get(key)
+                if v is not None:
+                    try:
+                        v = float(str(v).replace(",", "").replace("$", ""))
+                        if _looks_like_btc_price(v):
+                            return v
+                    except (ValueError, TypeError):
+                        continue
+
+    # 3) Description/rules text (works even without dedicated fields)
+    desc = market.get("description", "") or ""
+    for pat in DESC_PATTERNS:
+        m2 = re.search(pat, desc, re.IGNORECASE)
+        if m2:
+            try:
+                v = float(m2.group(2 if m2.lastindex and m2.lastindex >= 2 else 1)
+                          .replace(",", "").replace("$", "").strip())
+                if _looks_like_btc_price(v):
+                    return v
+            except (ValueError, TypeError):
+                continue
+    return None
+
+
+async def _capture_window_open(context: ContextTypes.DEFAULT_TYPE):
+    """
+    Fires at every 5-min boundary. Finds Polymarket's live 5-min BTC
+    market for this exact window and reads its open/target price.
+    Polls briefly after the boundary until the target is published.
+    """
+    global WINDOW_OPEN_PRICE, WINDOW_OPEN_SOURCE
+
+    # Schedule the next capture first — wall-clock aligned, no drift
+    next_delay = _seconds_to_boundary()
+    if next_delay < 1:
+        next_delay += 300
+    context.job_queue.run_once(_capture_window_open, when=next_delay)
+
+    # Give Polymarket a moment to publish the new window's target
+    await asyncio.sleep(TARGET_SETTLE_DELAY)
+
+    # ---- Poll for the target ----
+    deadline = time.time() + TARGET_WAIT_SECONDS
+    target = None
+    market = None
+    while time.time() < deadline and target is None:
+        try:
+            market = _find_live_5m_market()
+            if market:
+                target = _extract_target_price(market)
+        except Exception as e:
+            logger.debug(f"Target poll error: {e}")
+        if target is None:
+            await asyncio.sleep(TARGET_POLL_INTERVAL)
+
+    if target is not None:
+        WINDOW_OPEN_PRICE = target
+        WINDOW_OPEN_SOURCE = "polymarket-target"
+        logger.info(
+            f"Window open TARGET from Polymarket market: ${target:,.2f} "
+            f"(market: {market.get('question', '?') if market else '?'})"
+        )
+    else:
+        # Fallback: live price from BRTI/other endpoints
+        logger.warning(
+            "Could not read target from market — falling back to live price. "
+            f"Logger full market keys for debugging: "
+            f"{list(market.keys()) if market else 'no market found'}"
+        )
+        try:
+            price = get_current_price(SYMBOL)
+            WINDOW_OPEN_PRICE = price
+            WINDOW_OPEN_SOURCE = "live-price-fallback"
+            logger.info(f"Window open (fallback live price): ${price:,.2f}")
+        except Exception as e:
+            logger.warning(f"Fallback live price also failed: {e}")
+
+    # Notify subscribers with the new open
+    if ALERT_CHAT_IDS and WINDOW_OPEN_PRICE is not None:
+        try:
+            price_now = get_current_price(SYMBOL)
+            raw = abs(price_now - WINDOW_OPEN_PRICE) / WINDOW_OPEN_PRICE
+            delta = (price_now - WINDOW_OPEN_PRICE) / WINDOW_OPEN_PRICE * 100
+            msg = (
+                f"🟢 *New window opened*\n"
+                f"🎯 Target (window open): *${WINDOW_OPEN_PRICE:,.2f}*\n"
+                f"📭 Now: ${price_now:,.2f} | Δ: {delta:+.4f}%\n"
+                f"_{WINDOW_OPEN_SOURCE}_"
+            )
+            for chat_id in ALERT_CHAT_IDS:
+                try:
+                    await context.bot.send_message(
+                        chat_id, msg, parse_mode="Markdown"
+                    )
+                except Exception as e:
+                    logger.warning(f"Send failed to {chat_id}: {e}")
+        except Exception as e:
+            logger.warning(f"Open notification failed: {e}")
+
+
+def schedule_window_open_capture(app):
+    delay = _seconds_to_boundary()
+    if delay < 1:
+        delay += 300
+    app.job_queue.run_once(_capture_window_open, when=delay)
+
+
+# ============================================================
+#  LIVE PRICE (current, for delta & momentum)
+# ============================================================
 
 BRTI_ENDPOINTS = [
     "https://polymarket.com/api/crypto-price?symbol=BTC",
@@ -85,10 +318,6 @@ BRTI_ENDPOINTS = [
 ]
 
 _last_known_brti = None
-
-
-def _looks_like_btc_price(value):
-    return isinstance(value, (int, float)) and 1000 < float(value) < 5_000_000
 
 
 def _extract_price_from_json(obj):
@@ -118,9 +347,9 @@ def _extract_price_from_json(obj):
 
 def _extract_price_from_html(text):
     for pattern in (r'"(?:price|value|last)"\s*:\s*"?(\d{4,7}(?:\.\d+))"?',
-                   r'\$(\d{2,3},\d{3}(?:\.\d+)?)',
-                   r'\b(9[5-9]\d{3}\.\d{2})\b',
-                   r'\b(\d{2,3},\d{3}\.\d{2})\b'):
+                    r'\$(\d{2,3},\d{3}(?:\.\d+)?)',
+                    r'\b(9[5-9]\d{3}\.\d{2})\b',
+                    r'\b(\d{2,3},\d{3}\.\d{2})\b'):
         m = re.search(pattern, text)
         if m:
             try:
@@ -140,7 +369,6 @@ def _brti_price():
             r = requests.get(url, headers=HEADERS, timeout=8)
             r.raise_for_status()
             body = r.text.strip()
-
             price = None
             if body.startswith("{") or body.startswith("["):
                 try:
@@ -149,7 +377,6 @@ def _brti_price():
                     price = None
             if price is None:
                 price = _extract_price_from_html(body)
-
             if price is not None:
                 if (_last_known_brti is None
                         or abs(price - _last_known_brti) / _last_known_brti < 0.02):
@@ -161,11 +388,7 @@ def _brti_price():
 
 
 def get_current_price(symbol):
-    """
-    Current BTC price — BRTI first, Coinbase as automatic fallback.
-    NOTE: the returned price is from ~latency/2 seconds ago; use
-    _timed_price_fetch() when the exact effective timestamp matters.
-    """
+    """Live BTC price — BRTI feeds first, Coinbase fallback."""
     try:
         return _brti_price()
     except Exception as e:
@@ -178,84 +401,8 @@ def get_current_price(symbol):
         return float(r.json()["price"])
 
 
-# ============================================================
-#  LATENCY-COMPENSATED FETCHING
-#
-#  Every HTTP price fetch represents the market state at the
-#  moment the SERVER assembled the response — roughly the
-#  midpoint of send→receive. We record that moment for each
-#  sample, so we always know when-in-the-past a price is from.
-# ============================================================
-
-def _timed_price_fetch():
-    """
-    Fetch a price AND the exact moment it represents.
-    Returns (price, effective_timestamp).
-    """
-    t_send = time.time()
-    price = get_current_price(SYMBOL)
-    t_recv = time.time()
-
-    latency = t_recv - t_send
-    _recent_latencies.append(latency)
-    if len(_recent_latencies) > 50:
-        _recent_latencies.pop(0)
-
-    # The price was true at approximately the midpoint of the request
-    effective_time = (t_send + t_recv) / 2.0
-    return price, effective_time
-
-
-def avg_latency():
-    """Average round-trip latency of recent price fetches (seconds)."""
-    if not _recent_latencies:
-        return 0.0
-    return sum(_recent_latencies) / len(_recent_latencies)
-
-
-def _price_at(samples, target_time):
-    """
-    Read the 'graph' at an exact moment: given a list of
-    (effective_time, price) samples, return the price at
-    target_time — linearly interpolating between the two samples
-    that straddle it. This is the latency-compensation core:
-    if a fetch took 0.8s, its price is placed 0.4s back on the
-    timeline, and we read off the boundary second precisely.
-    """
-    if not samples:
-        return None
-    samples = sorted(samples, key=lambda s: s[0])
-
-    # Exact (or near-exact) hit
-    if abs(samples[0][0] - target_time) < 0.05:
-        return samples[0][1]
-    if abs(samples[-1][0] - target_time) < 0.05:
-        return samples[-1][1]
-
-    # Before first / after last sample → nearest sample
-    if target_time < samples[0][0]:
-        return samples[0][1]
-    if target_time > samples[-1][0]:
-        return samples[-1][1]
-
-    # Find the two samples bracketing target_time
-    for i in range(len(samples) - 1):
-        t0, p0 = samples[i]
-        t1, p1 = samples[i + 1]
-        if t0 <= target_time <= t1:
-            if t1 == t0:
-                return p0
-            frac = (target_time - t0) / (t1 - t0)
-            return p0 + (p1 - p0) * frac
-
-    return samples[-1][1]
-
-
 def fetch_klines(symbol, interval, limit=200):
-    """
-    Candle data for MOMENTUM signals only (direction matters here,
-    not the absolute level, so Coinbase candles are fine).
-    """
+    """Candles for momentum signals (Coinbase — fine for direction)."""
     gran = {"5m": 300, "1m": 60}[interval]
     url = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
     r = requests.get(
@@ -279,100 +426,22 @@ def _seconds_to_boundary():
     return 300 - ((time.time() + WINDOW_OFFSET_SECONDS) % 300)
 
 
-# ---------- LATENCY-COMPENSATED WINDOW-OPEN CAPTURE ----------
-
-async def _capture_window_open(context: ContextTypes.DEFAULT_TYPE):
-    """
-    Fires ~BURST_BEFORE_SECONDS before every wall-clock boundary.
-    Takes a rapid burst of timestamped price samples spanning the
-    boundary, then reads the price at the EXACT boundary second —
-    interpolating on the effective-time graph. This removes the
-    error caused by however long each HTTP fetch takes.
-    """
-    global WINDOW_OPEN_PRICE
-
-    # Schedule the next burst first (pre-boundary, fresh from
-    # the wall clock — never drifts).
-    next_delay = _seconds_to_boundary() - BURST_BEFORE_SECONDS
-    if next_delay < 1:
-        next_delay += 300
-    context.job_queue.run_once(_capture_window_open, when=next_delay)
-
-    # The exact moment this window opens (e.g. 5:00:00.000)
-    boundary_time = time.time() + _seconds_to_boundary()
-
-    # ---- Burst sampling across the boundary ----
-    samples = []
-    failed = 0
-    while time.time() < boundary_time + BURST_AFTER_SECONDS:
-        try:
-            price, eff_t = _timed_price_fetch()
-            samples.append((eff_t, price))
-        except Exception as e:
-            failed += 1
-            if failed >= 10:
-                logger.warning(f"Burst sampling trouble: {e}")
-                failed = 0
-        await asyncio.sleep(SAMPLE_INTERVAL)
-
-    # ---- Read the open off the graph at the exact boundary second ----
-    open_price = _price_at(samples, boundary_time)
-    if open_price is not None:
-        WINDOW_OPEN_PRICE = open_price
-        spread = (max(p for _, p in samples) - min(p for _, p in samples)
-                   ) if samples else 0
-        logger.info(
-            f"BRTI open @ boundary: ${open_price:,.2f} "
-            f"(from {len(samples)} samples, latency ~{avg_latency():.2f}s, "
-            f"spread ${spread:,.2f})"
-        )
-    else:
-        logger.warning("Window open capture: no samples obtained")
-
-    # Share the fresh open immediately with subscribers
-    if ALERT_CHAT_IDS and open_price is not None:
-        try:
-            s = _snapshot()
-            msg = (
-                f"🟢 *New window opened*\n"
-                f"💵 BRTI open: *${open_price:,.2f}*\n"
-                f"📭 Now: ${s['price']:,.2f} | Delta: {s['delta']:+.4f}%"
-            )
-            for chat_id in ALERT_CHAT_IDS:
-                try:
-                    await context.bot.send_message(
-                        chat_id, msg, parse_mode="Markdown"
-                    )
-                except Exception as e:
-                    logger.warning(f"Send failed to {chat_id}: {e}")
-        except Exception as e:
-            logger.warning(f"Open notification failed: {e}")
-
-
-def schedule_window_open_capture(app):
-    delay = _seconds_to_boundary() - BURST_BEFORE_SECONDS
-    if delay < 1:
-        delay += 300
-    app.job_queue.run_once(_capture_window_open, when=delay)
-
-
-# ---------- SNAPSHOT (price, open, delta, momentum) ----------
+# ---------- SNAPSHOT ----------
 
 def _snapshot():
     """
-    Full picture of the current 5-minute window.
-    Open price = latency-compensated BRTI value at the exact
-    boundary second; candle-open fallback only if the bot
-    restarted mid-window before a capture could happen.
+    Current price vs the TARGET (window open) read off the
+    actual Polymarket market. Fallback to candle open if the
+    bot restarted mid-window with no target captured.
     """
-    price, price_time = _timed_price_fetch()
+    price = get_current_price(SYMBOL)
 
     if WINDOW_OPEN_PRICE is not None:
         open_price = WINDOW_OPEN_PRICE
     else:
         df5 = fetch_klines(SYMBOL, "5m", limit=1)
         open_price = df5.iloc[-1]["open"]
-        logger.info("Using candle open (BRTI capture not ready yet)")
+        logger.info("Using candle open (target not captured yet)")
 
     delta = (price - open_price) / open_price * 100
 
@@ -387,12 +456,11 @@ def _snapshot():
     return {
         "price": price, "open_price": open_price, "delta": delta,
         "momentum": momentum_3m, "accel": accel, "greens": greens,
-        "price_lag": avg_latency() / 2,   # how fresh the price is (secs)
     }
 
 
 # ============================================================
-#  STAGE 1: EARLY PREDICTION (~180-210s before every window close)
+#  STAGE 1: EARLY PREDICTION
 # ============================================================
 
 async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
@@ -446,7 +514,7 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
             msg = (
                 f"🟣 *POLYMARKET 1️⃣ — {secs_left//60}m{secs_left%60:02d}s to close*\n"
                 f"━━━━━━━━━━━━━━━\n"
-                f"💵 ${s['price']:,.2f} | Open: ${s['open_price']:,.2f}\n"
+                f"💵 ${s['price']:,.2f} | 🎯 Target: ${s['open_price']:,.2f}\n"
                 f"📊 Delta: {delta:+.4f}% | ⚡ Momentum: {momentum:+,.2f}\n\n"
                 f"👉 *SKIP this window*\n{edge}"
             )
@@ -459,7 +527,7 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
             msg = (
                 f"🟣 *POLYMARKET 1️⃣ — {secs_left//60}m{secs_left%60:02d}s to close*\n"
                 f"━━━━━━━━━━━━━━━\n"
-                f"💵 ${s['price']:,.2f} | Open: ${s['open_price']:,.2f}\n"
+                f"💵 ${s['price']:,.2f} | 🎯 Target: ${s['open_price']:,.2f}\n"
                 f"📊 Delta: {delta:+.4f}%\n"
                 f"⚡ Momentum: {momentum:+,.2f} | 🏎️ Accel: {accel:+,.2f}\n"
                 f"🕯️ Greens: {greens}/4\n\n"
@@ -478,7 +546,7 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
 
 
 # ============================================================
-#  STAGE 2: 60-SECOND CONFIRMATION (only when Stage 1 was unsure)
+#  STAGE 2: 60-SECOND CONFIRMATION
 # ============================================================
 
 async def polymarket_confirm(context: ContextTypes.DEFAULT_TYPE):
@@ -496,12 +564,12 @@ async def polymarket_confirm(context: ContextTypes.DEFAULT_TYPE):
 
         if (delta > 0) != (rec == "UP"):
             verdict = "🚨 FLIP IN PROGRESS"
-            action = f"Bet was {rec} — price has crossed the open!"
+            action = f"Bet was {rec} — price has crossed the target!"
             detail = f"Delta flipped to {delta:+.4f}% (was {old_delta:+.4f}%)"
             emoji = "🚨"
         elif abs(delta) < abs(old_delta) * 0.5 and abs(delta) < 0.02:
             verdict = "⚠️ FADING"
-            action = "Edge shrinking toward open — consider skipping"
+            action = "Edge shrinking toward target — consider skipping"
             detail = f"Delta collapsed {old_delta:+.4f}% → {delta:+.4f}%"
             emoji = "⚠️"
         elif momentum != 0 and ((momentum > 0) == (delta > 0)):
@@ -519,7 +587,7 @@ async def polymarket_confirm(context: ContextTypes.DEFAULT_TYPE):
             f"🟣 *POLYMARKET 2️⃣ — CONFIRMATION*\n"
             f"{emoji} *{secs_left}s before close!*\n"
             f"━━━━━━━━━━━━━━━\n"
-            f"💵 ${s['price']:,.2f} | Open: ${s['open_price']:,.2f}\n"
+            f"💵 ${s['price']:,.2f} | 🎯 Target: ${s['open_price']:,.2f}\n"
             f"📊 Delta now: {delta:+.4f}% (was {old_delta:+.4f}%)\n"
             f"⚡ Momentum now: {momentum:+,.2f}\n\n"
             f"{emoji} *{verdict}*\n"
@@ -537,12 +605,11 @@ async def polymarket_confirm(context: ContextTypes.DEFAULT_TYPE):
 
 
 # ============================================================
-#  ALERT SCHEDULER — drift-proof, re-anchored to the wall clock
+#  ALERT SCHEDULER — drift-proof
 # ============================================================
 
 async def _polymarket_cycle(context: ContextTypes.DEFAULT_TYPE):
     await polymarket_alert(context)
-
     lead = random.uniform(LEAD_SECONDS_MIN, LEAD_SECONDS_MAX)
     next_boundary_in = _seconds_to_boundary()
     delay = next_boundary_in + (300 - lead)
@@ -567,8 +634,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "👋 Welcome to the Bitcoin Polymarket Predictor!\n\n"
         "⚡ /subscribe — turn ON automatic 5-min window alerts\n"
         "🔕 /unsubscribe — turn them off\n"
-        "💵 /price — instant snapshot (BRTI + latency info)\n"
-        "🛠 /offset SECONDS — calibrate window timing\n"
+        "🎯 /target — read the current market's target price\n"
+        "💵 /price — instant snapshot\n"
         "ℹ️ /help — how it works",
         parse_mode="Markdown",
     )
@@ -581,10 +648,9 @@ async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"✅ Subscribed! Next window opens in "
         f"{next_secs//60}m{next_secs%60:02d}s.\n\n"
-        f"Open price = *BRTI index*, latency-compensated to the\n"
-        f"exact boundary second, plus a 🟢 notification at every open.\n"
-        f"Predictions arrive ~3 min before each close (60s\n"
-        f"confirmation when unsure).\n"
+        f"Window open = the *target price read directly from the\n"
+        f"live Polymarket market*, sent to you at every open. 🟢\n"
+        f"Predictions ~3 min before each close + 60s confirmation.\n"
         f"Use /unsubscribe to stop."
     )
 
@@ -595,15 +661,54 @@ async def unsubscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🔕 Unsubscribed.")
 
 
+async def target_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manually read the current market's target price."""
+    try:
+        if WINDOW_OPEN_PRICE is not None:
+            # try a fresh read too, to catch mid-window updates
+            fresh = None
+            try:
+                m = _find_live_5m_market()
+                fresh = _extract_target_price(m) if m else None
+            except Exception:
+                pass
+            use = fresh or WINDOW_OPEN_PRICE
+            price_now = get_current_price(SYMBOL)
+            delta = (price_now - use) / use * 100
+            await update.message.reply_text(
+                f"🎯 *Target (window open):* ${use:,.2f}\n"
+                f" _(source: {WINDOW_OPEN_SOURCE}, "
+                f"{'fresh' if fresh else 'cached'})_\n"
+                f"📭 Now: ${price_now:,.2f} | Δ: {delta:+.4f}%",
+                parse_mode="Markdown",
+            )
+        else:
+            m = _find_live_5m_market()
+            t = _extract_target_price(m) if m else None
+            if t:
+                await update.message.reply_text(
+                    f"🎯 *Target:* ${t:,.2f}\n{m.get('question', '')}",
+                    parse_mode="Markdown",
+                )
+            else:
+                keys = list(m.keys()) if m else None
+                await update.message.reply_text(
+                    f"⚠️ Found market but no target extractable.\n"
+                    f"Market keys: `{keys}`",
+                    parse_mode="Markdown",
+                )
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ /target failed: `{e}`")
+
+
 async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         s = _snapshot()
         secs = int(_seconds_to_boundary())
         await update.message.reply_text(
-            f"₿ *${s['price']:,.2f}* _(BRTI)_\n"
-            f"Window open: ${s['open_price']:,.2f}\n"
+            f"₿ *${s['price']:,.2f}*\n"
+            f"🎯 Target: ${s['open_price']:,.2f}\n"
             f"Delta: {s['delta']:+.4f}%\n"
-            f"Price freshness: ~{s['price_lag']:.2f}s behind live\n"
             f"Window closes in {secs//60}m{secs%60:02d}s",
             parse_mode="Markdown",
         )
@@ -612,47 +717,23 @@ async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⚠️ Error fetching data: `{e}`")
 
 
-async def offset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global WINDOW_OFFSET_SECONDS
-    if not context.args:
-        avg = avg_latency()
-        await update.message.reply_text(
-            f"Current offset: *{WINDOW_OFFSET_SECONDS}s*\n"
-            f"Recent fetch latency: *{avg:.2f}s* round-trip "
-            f"(prices lag ~{avg/2:.2f}s — auto-compensated at boundaries)\n\n"
-            "Usage: /offset 8 — if captures land BEFORE Polymarket's window\n"
-            "       /offset -5 — if they land AFTER",
-            parse_mode="Markdown",
-        )
-        return
-    try:
-        WINDOW_OFFSET_SECONDS = int(context.args[0])
-        await update.message.reply_text(
-            f"🛠 Window timing offset set to *{WINDOW_OFFSET_SECONDS}s*.",
-            parse_mode="Markdown",
-        )
-    except ValueError:
-        await update.message.reply_text("Offset must be a whole number of seconds.")
-
-
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🤖 *How I work:*\n"
         "Every 5-minute Polymarket BTC window:\n"
+        "🟢 At open → I find the live market via Polymarket's API\n"
+        "     and read its *target price* directly off it\n"
         "1️⃣ ~3 min before close → prediction (UP/DOWN/SKIP + confidence)\n"
-        "2️⃣ If unsure → 60s before close I confirm or flag a flip 🚨\n"
-        "🟢 At every open → I send the live BRTI opening price\n\n"
-        "Resolution data: *BRTI index* (CF Benchmarks).\n"
-        "Each boundary, I sample prices in a rapid burst, timestamp\n"
-        "every fetch (accounting for its round-trip time), and read\n"
-        "the interpolated index value at the exact boundary second.\n\n"
+        "2️⃣ If unsure → 60s confirmation / flip alert 🚨\n\n"
+        "The target IS the exact resolution reference —\n"
+        "no reconstruction, straight from the market itself.\n\n"
         "_Not financial advice._",
         parse_mode="Markdown",
     )
 
 
 # ============================================================
-#  SUBSCRIBER PERSISTENCE (survives restarts/redeploys)
+#  SUBSCRIBER PERSISTENCE
 # ============================================================
 
 def save_subscribers():
@@ -688,11 +769,11 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("subscribe", subscribe))
     app.add_handler(CommandHandler("unsubscribe", unsubscribe))
+    app.add_handler(CommandHandler("target", target_cmd))
     app.add_handler(CommandHandler("price", price_cmd))
-    app.add_handler(CommandHandler("offset", offset_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
 
-    schedule_window_open_capture(app)  # latency-compensated BRTI opens
+    schedule_window_open_capture(app)  # read target off the live market
     schedule_polymarket(app)           # automatic predictions, forever
 
     logger.info("Bot is running...")

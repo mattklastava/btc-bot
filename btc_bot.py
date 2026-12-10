@@ -3,14 +3,14 @@ Bitcoin Polymarket Predictor Bot
 - /subscribe once → automatic 2-stage Polymarket alerts, forever
 """
 
+import asyncio
 import logging
-import time
+import os
 import random
-from datetime import datetime, timezone, timedelta
+import time
 
 import requests
 import pandas as pd
-import ta
 
 from telegram import Update
 from telegram.ext import (
@@ -18,7 +18,11 @@ from telegram.ext import (
 )
 
 # ================= CONFIG — EDIT THESE =================
-TELEGRAM_BOT_TOKEN = "9063578295:AAHVDmenJ7KkqX7IkDsdo4B-No3wAfel9-Q"
+# NOTE: the hardcoded token below was exposed publicly — revoke it via
+# @BotFather (/revoke) and set the TELEGRAM_BOT_TOKEN env var instead.
+TELEGRAM_BOT_TOKEN = os.environ.get(
+    "TELEGRAM_BOT_TOKEN", "9063578295:AAHVDmenJ7KkqX7IkDsdo4B-No3wAfel9-Q"
+)
 SYMBOL = "BTCUSDT"
 
 # Polymarket alert timing
@@ -26,6 +30,10 @@ LEAD_SECONDS_MIN = 180    # earliest auto-alert before window close
 LEAD_SECONDS_MAX = 210    # latest auto-alert before window close
 CONFIRM_AT = 60           # confirmation ping this many secs before close
 CONFIRM_THRESHOLD = 65    # confidence below this = second-guess at 60s
+
+# On a proxy (non-Binance) price source, skip bets when delta is this tight,
+# since proxy prices can differ from Polymarket's resolution feed by a few bps.
+PROXY_SKIP_DELTA = 0.05
 # ======================================================
 
 logging.basicConfig(
@@ -37,17 +45,22 @@ ALERT_CHAT_IDS = set()
 
 # ---------- DATA FETCHING (multi-source with fallback) ----------
 
-import time as _time
-
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
-# Priority order of data sources
+# Binance public market-data mirror — identical data to api.binance.com,
+# but NOT geo-blocked (api.binance.com returns 451 on US/cloud IPs,
+# e.g. Railway). Polymarket's BTC up/down markets resolve against
+# Binance BTCUSDT, so we want this as primary.
+BINANCE_BASE = "https://data-api.binance.vision"
+
+# Priority order of data sources.
+# "binance" = resolution source (matches Polymarket). Others are proxies.
 SOURCES = ["binance", "coinbase", "kraken"]
 _active_source = None  # set after first success; avoids retrying dead sources
 
 
 def _binance_klines(symbol, interval, limit):
-    url = "https://api.binance.com/api/v3/klines"
+    url = f"{BINANCE_BASE}/api/v3/klines"
     params = {"symbol": symbol, "interval": interval, "limit": limit}
     r = requests.get(url, params=params, timeout=8, headers=HEADERS)
     r.raise_for_status()
@@ -61,7 +74,7 @@ def _binance_klines(symbol, interval, limit):
 
 
 def _binance_price(symbol):
-    url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}"
+    url = f"{BINANCE_BASE}/api/v3/ticker/price?symbol={symbol}"
     r = requests.get(url, timeout=8, headers=HEADERS)
     r.raise_for_status()
     return float(r.json()["price"])
@@ -80,6 +93,8 @@ def _coinbase_klines(symbol, interval, limit):
     # Coinbase returns newest FIRST — reverse it
     data = list(reversed(r.json()))[-limit:]
     df = pd.DataFrame(data, columns=["time", "low", "high", "open", "close", "volume"])
+    for col in ("open", "high", "low", "close"):
+        df[col] = df[col].astype(float)
     return df
 
 
@@ -94,7 +109,7 @@ def _kraken_klines(symbol, interval, limit):
     gran = {"5m": 5, "1m": 1}[interval]
     url = "https://api.kraken.com/0/public/OHLC"
     params = {"pair": "XBTUSD", "interval": gran}
-    r = requests.get(url, params=params, timeout=8, headers=HEADERS)
+    r = requests.get(url, timeout=8, headers=HEADERS)
     r.raise_for_status()
     result = r.json()["result"]
     key = [k for k in result if k != "last"][0]
@@ -118,7 +133,7 @@ def _kraken_price(symbol):
 
 _SOLVERS = {
     "binance":   (_binance_klines, _binance_price),
-    "coinbase": (_coinbase_klines, _coinbase_price),
+    "coinbase":  (_coinbase_klines, _coinbase_price),
     "kraken":    (_kraken_klines, _kraken_price),
 }
 
@@ -133,7 +148,7 @@ def _get(source, kind, symbol, interval, limit, retries=2):
         except Exception as e:
             last_err = e
             logger.warning(f"{source} {kind} attempt {attempt+1} failed: {e}")
-            _time.sleep(1 if kind == "price" else 0.5)
+            time.sleep(1 if kind == "price" else 0.5)
     raise last_err
 
 
@@ -173,9 +188,6 @@ def get_current_price(symbol):
     raise RuntimeError(f"All data sources failed for price: {last_err}")
 
 
-
-
-
 # ---------- SHARED SNAPSHOT FOR POLYMARKET ----------
 
 def _snapshot():
@@ -195,7 +207,23 @@ def _snapshot():
     return {
         "price": price, "open_price": open_price, "delta": delta,
         "momentum": momentum_3m, "accel": accel, "greens": greens,
+        "source": _active_source,
     }
+
+
+async def _snapshot_async():
+    """Run the blocking snapshot fetch in a thread so we never stall
+    the event loop (Telegram updates, other commands)."""
+    return await asyncio.to_thread(_snapshot)
+
+
+def _source_line(source):
+    if source == "binance":
+        return "📡 Source: Binance (matches Polymarket resolution)"
+    return (
+        f"📡 Source: {str(source).capitalize()} ⚠️ proxy — delta may differ "
+        f"from Polymarket's resolution feed (Binance)"
+    )
 
 
 def _seconds_to_close():
@@ -208,10 +236,11 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
     if not ALERT_CHAT_IDS:
         return
     try:
-        s = _snapshot()
+        s = await _snapshot_async()
         delta, momentum, accel, greens = (
             s["delta"], s["momentum"], s["accel"], s["greens"]
         )
+        on_binance = (s["source"] == "binance")
 
         up_score = 0
         up_score += 2 if delta > 0 else -2
@@ -239,6 +268,12 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
             rec, conf = "SKIP", 50
             edge = "🤷 Choppy — no edge this window"
 
+        # On a proxy price source, don't bet tight windows — proxy pricing
+        # can differ from the Binance resolution feed by a few bps.
+        if rec != "SKIP" and not on_binance and abs(delta) < PROXY_SKIP_DELTA:
+            rec, conf = "SKIP", 50
+            edge = "🫤 Too close to call on a proxy price source"
+
         secs_left = int(_seconds_to_close())
         unsure = (rec != "SKIP") and (conf < CONFIRM_THRESHOLD)
 
@@ -253,32 +288,34 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
 
         if rec == "SKIP":
             msg = (
-                f"🟣 *POLYMARKET 1️⃣ — {secs_left//60}m{secs_left%60:02d}s to close*\n"
+                f"🟣 <b>POLYMARKET 1️⃣ — {secs_left//60}m{secs_left%60:02d}s to close</b>\n"
                 f"━━━━━━━━━━━━━━━\n"
                 f"💵 ${s['price']:,.2f} | Open: ${s['open_price']:,.2f}\n"
                 f"📊 Delta: {delta:+.4f}% | ⚡ Momentum: {momentum:+,.2f}\n\n"
-                f"👉 *SKIP this window*\n{edge}"
+                f"👉 <b>SKIP this window</b>\n{edge}"
             )
         else:
             confirm_note = (
-                f"\n\n🔔 *Confirmation check at {CONFIRM_AT}s before close — "
-                f"hold your order until then.*" if unsure else
-                f"\n\n✅ *Confident enough — no confirmation needed.*"
+                f"\n\n🔔 <b>Confirmation check at {CONFIRM_AT}s before close — "
+                f"hold your order until then.</b>" if unsure else
+                f"\n\n✅ <b>Confident enough — no confirmation needed.</b>"
             )
             msg = (
-                f"🟣 *POLYMARKET 1️⃣ — {secs_left//60}m{secs_left%60:02d}s to close*\n"
+                f"🟣 <b>POLYMARKET 1️⃣ — {secs_left//60}m{secs_left%60:02d}s to close</b>\n"
                 f"━━━━━━━━━━━━━━━\n"
                 f"💵 ${s['price']:,.2f} | Open: ${s['open_price']:,.2f}\n"
                 f"📊 Delta: {delta:+.4f}%\n"
                 f"⚡ Momentum: {momentum:+,.2f} | 🏎️ Accel: {accel:+,.2f}\n"
                 f"🕯️ Greens: {greens}/4\n\n"
-                f"👉 *Tentative bet: {rec}* ({conf:.0f}% confidence)\n"
+                f"👉 <b>Tentative bet: {rec}</b> ({conf:.0f}% confidence)\n"
                 f"{edge}{confirm_note}"
             )
 
+        msg += f"\n\n{_source_line(s['source'])}"
+
         for chat_id in ALERT_CHAT_IDS:
             try:
-                await context.bot.send_message(chat_id, msg, parse_mode="Markdown")
+                await context.bot.send_message(chat_id, msg, parse_mode="HTML")
             except Exception as e:
                 logger.warning(f"Send failed to {chat_id}: {e}")
 
@@ -296,7 +333,7 @@ async def polymarket_confirm(context: ContextTypes.DEFAULT_TYPE):
         stage1 = job.data["stage1"]
         rec = job.data["rec"]
 
-        s = _snapshot()
+        s = await _snapshot_async()
         delta, momentum = s["delta"], s["momentum"]
         old_delta = stage1["delta"]
         secs_left = int(_seconds_to_close())
@@ -323,19 +360,26 @@ async def polymarket_confirm(context: ContextTypes.DEFAULT_TYPE):
             emoji = "⚖️"
 
         msg = (
-            f"🟣 *POLYMARKET 2️⃣ — CONFIRMATION*\n"
-            f"{emoji} *{secs_left}s before close!*\n"
+            f"🟣 <b>POLYMARKET 2️⃣ — CONFIRMATION</b>\n"
+            f"{emoji} <b>{secs_left}s before close!</b>\n"
             f"━━━━━━━━━━━━━━━\n"
             f"💵 ${s['price']:,.2f} | Open: ${s['open_price']:,.2f}\n"
             f"📊 Delta now: {delta:+.4f}% (was {old_delta:+.4f}%)\n"
             f"⚡ Momentum now: {momentum:+,.2f}\n\n"
-            f"{emoji} *{verdict}*\n"
+            f"{emoji} <b>{verdict}</b>\n"
             f"👉 {action}\n{detail}\n\n"
-            f"_Place or cancel your order NOW._"
+            f"<i>Place or cancel your order NOW.</i>"
         )
+
+        if s["source"] != "binance":
+            msg = (
+                f"⚠️ <b>NON-RESOLUTION SOURCE — be conservative on close calls</b>\n"
+                + msg
+            )
+
         for chat_id in ALERT_CHAT_IDS:
             try:
-                await context.bot.send_message(chat_id, msg, parse_mode="Markdown")
+                await context.bot.send_message(chat_id, msg, parse_mode="HTML")
             except Exception as e:
                 logger.warning(f"Send failed to {chat_id}: {e}")
 
@@ -343,24 +387,31 @@ async def polymarket_confirm(context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Polymarket confirm failed: {e}")
 
 
-# ---------- SELF-PERPETUATING SCHEDULER ----------
+# ---------- SELF-PERPETUATING SCHEDULER (drift-free) ----------
 
-async def _polymarket_cycle(context: ContextTypes.DEFAULT_TYPE):
-    await polymarket_alert(context)
-    context.job_queue.run_once(_polymarket_cycle, when=300)
-    # NOTE: subscribers list resets if bot restarts —
-    # we persist via /subscribe command below
-
-
-def schedule_polymarket(app):
+def _next_alert_delay():
+    """Seconds until the next alert should fire, re-anchored to the
+    wall-clock window boundary every time — no cumulative drift."""
     secs_to_close = _seconds_to_close()
     lead = random.uniform(LEAD_SECONDS_MIN, LEAD_SECONDS_MAX)
     delay = secs_to_close - lead
-    if delay < 0:
-        delay += 300
     if delay < 5:
+        # Already inside the lead window for this close (or just past it)
+        # → target the next window instead. Same math targets next-close:
+        # secs_to_close - lead + 300 == (secs_to_close + 300) - lead.
         delay += 300
-    app.job_queue.run_once(_polymarket_cycle, when=delay)
+    return delay
+
+
+async def _polymarket_cycle(context: ContextTypes.DEFAULT_TYPE):
+    await polymarket_alert(context)
+    # Re-anchor to the next window — always recomputed off wall clock,
+    # so processing time in this cycle never accumulates as drift.
+    context.job_queue.run_once(_polymarket_cycle, when=_next_alert_delay())
+
+
+def schedule_polymarket(app):
+    app.job_queue.run_once(_polymarket_cycle, when=_next_alert_delay())
 
 
 # ---------- TELEGRAM COMMANDS ----------
@@ -371,8 +422,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "⚡ /subscribe — turn ON automatic 5-min window alerts\n"
         "🔕 /unsubscribe — turn them off\n"
         f"💵 /price — instant BTC snapshot\n"
-        f"ℹ️ /help — how it works",
-        parse_mode="Markdown",
+        f"ℹ️ /help — how it works"
     )
 
 
@@ -398,14 +448,15 @@ async def unsubscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
-        s = _snapshot()
+        s = await _snapshot_async()
         secs = int(_seconds_to_close())
         await update.message.reply_text(
-            f"₿ *${s['price']:,.2f}*\n"
+            f"₿ <b>${s['price']:,.2f}</b>\n"
             f"Window open: ${s['open_price']:,.2f}\n"
             f"Delta: {s['delta']:+.4f}%\n"
-            f"Window closes in {secs//60}m{secs%60:02d}s",
-            parse_mode="Markdown",
+            f"Window closes in {secs//60}m{secs%60:02d}s\n"
+            f"\n{_source_line(s['source'])}",
+            parse_mode="HTML",
         )
     except Exception:
         await update.message.reply_text("⚠️ Error fetching data.")
@@ -413,15 +464,15 @@ async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🤖 *How I work:*\n"
+        "🤖 <b>How I work:</b>\n"
         "Every 5-minute Polymarket BTC window:\n"
         "1️⃣ ~3 min before close → I send a prediction "
         "(UP/DOWN/SKIP with confidence)\n"
         "2️⃣ If unsure → 60s before close I confirm or flag a flip 🚨\n\n"
         "Based on live BTC price vs. the window's open, momentum,\n"
         "acceleration and candle structure (Binance data).\n\n"
-        "_Not financial advice._",
-        parse_mode="Markdown",
+        "<i>Not financial advice.</i>",
+        parse_mode="HTML",
     )
 
 

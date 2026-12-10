@@ -2,8 +2,10 @@
 Bitcoin Polymarket Predictor Bot
 - /subscribe once -> automatic 2-stage Polymarket alerts, forever
 - PRICE SOURCE PRIORITY:
-    1. Polymarket's own live websocket (wss://ws-live-data.polymarket.com,
-       channel price.crypto.twap, chainlink 60s TWAP) — tick-for-tick
+    1. Polymarket's live v2 websocket (ws-live-v2.polymarket.com, ticket
+       handshake via /api/ws-ticket) — with schema watchdog + fallback to
+       the proven ws-live-data socket if v2 goes silent.
+       Channel: price.crypto.twap (chainlink 60s TWAP) — tick-for-tick
        identical to what the game page displays.
     2. Direct BRTI HTTP endpoint (BRTI_DIRECT_URL) if available.
     3. Volume-weighted composite of public BRTI constituent venues
@@ -40,15 +42,30 @@ SYMBOL = "BTCUSDT"
 TARGET_SOURCE = "brti"   # only change to "binance" if you trade a
                          # Binance-candle-resolved market instead
 
-# ---- PRIMARY: Polymarket's own live price websocket ----
+# ---- PRIMARY: Polymarket's live price websocket (v2 first) ----
+WS_HOST_PRIMARY = "ws-live-v2.polymarket.com"     # needs ticket handshake
+WS_HOST_FALLBACK = "ws-live-data.polymarket.com"  # proven frame source
+WS_TICKET_URL = f"https://{WS_HOST_PRIMARY}/api/ws-ticket"
+
 # The exact subscription captured from the game page (DevTools).
-BRTI_WS_URL = "wss://ws-live-data.polymarket.com/"
 BRTI_WS_SUBSCRIBE = json.dumps({
     "channel": "price.crypto.twap",
     "filter": {"symbol": "btcusd", "window_seconds": 60, "provider": "chainlink"},
 })
-# A ws frame is considered fresh if received within this many seconds.
-WS_FRESH_MAX_AGE = 10
+
+# Alternate subscribe schemas in case the v2 gateway wants a different
+# shape. The watchdog cycles through these if no price frames arrive.
+BRTI_WS_SUBSCRIBE_ALTS = [
+    json.dumps({
+        "topic": "crypto", "type": "price",
+        "filters": "{\"symbols\":[\"BTC\"]}",
+    }),
+    json.dumps({"action": "subscribe", "symbols": ["BTC"]}),
+]
+
+WS_FRESH_MAX_AGE = 10      # ws frame fresh if received within this many secs
+WS_WATCHDOG_INTERVAL = 15   # no frames for this long -> cycle schema/reconnect
+WS_NO_FRAMES_LIMIT = 3     # after this many schema cycles on v2, drop to fallback host
 
 # ---- Fallback 1: direct BRTI HTTP endpoint (optional) ----
 BRTI_DIRECT_URL = os.environ.get("BRTI_DIRECT_URL", "")
@@ -112,13 +129,17 @@ def _jget(url, timeout=3.5):
 
 
 # =====================================================================
-# PRIMARY SOURCE: POLYMARKET LIVE PRICE WEBSOCKET
+# PRIMARY SOURCE: POLYMARKET LIVE PRICE WEBSOCKET (v2 + fallback host)
 # =====================================================================
 
 _ws_price = None
-_ws_price_ts = 0.0  # epoch secs derived from the frame's own timestamp
-_ws_recv_ts = 0.0   # epoch secs when we last received a frame
+_ws_price_ts = 0.0     # epoch secs derived from the frame's own timestamp
+_ws_recv_ts = 0.0     # epoch secs when we last received a frame
 _ws_lock = threading.Lock()
+_ws_app_ref = None
+_ws_sub_index = 0     # which subscribe schema we're currently using
+_ws_host = None        # "v2" or "fallback"
+_ws_fail_count = 0     # consecutive watchdog failures on current host
 
 
 def _parse_price_frame(message):
@@ -154,7 +175,7 @@ def _parse_price_frame(message):
 
 
 def _ws_on_message(ws, message):
-    global _ws_price, _ws_price_ts, _ws_recv_ts
+    global _ws_price, _ws_price_ts, _ws_recv_ts, _ws_fail_count
     p, ts_ms = _parse_price_frame(message)
     if p is None:
         return
@@ -162,42 +183,128 @@ def _ws_on_message(ws, message):
         _ws_price = p
         _ws_price_ts = (ts_ms / 1000.0) if ts_ms else time.time()
         _ws_recv_ts = time.time()
+        _ws_fail_count = 0  # frames flowing — reset the watchdog state
+
+
+def _build_subscribe_msg():
+    subs = [BRTI_WS_SUBSCRIBE] + BRTI_WS_SUBSCRIBE_ALTS
+    return subs[_ws_sub_index % len(subs)]
 
 
 def _ws_on_open(ws):
-    logger.info("Polymarket live price ws connected")
+    logger.info(f"Polymarket live price ws connected ({_ws_host})")
     for attempt in range(3):
         try:
-            ws.send(BRTI_WS_SUBSCRIBE)
+            ws.send(_build_subscribe_msg())
             return
         except Exception as e:
             logger.warning(f"WS subscribe send failed: {e}")
             time.sleep(1)
 
 
+def _get_ws_ticket():
+    """Fetch a fresh connect ticket from the v2 gateway."""
+    r = requests.get(
+        WS_TICKET_URL, timeout=5,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Origin": "https://polymarket.com",
+            "Referer": "https://polymarket.com/",
+        },
+    )
+    r.raise_for_status()
+    j = r.json()
+    # Handle the likely response shapes:
+    if isinstance(j, dict):
+        if "ticket" in j:
+            return j["ticket"]
+        if isinstance(j.get("data"), dict) and "ticket" in j["data"]:
+            return j["data"]["ticket"]
+    if isinstance(j, str):
+        return j
+    raise RuntimeError(f"unrecognized ws-ticket response: {str(j)[:200]}")
+
+
+def _connect_url():
+    """Build the socket URL for whichever host we're on right now."""
+    global _ws_host
+    if _ws_host == "v2":
+        try:
+            ticket = _get_ws_ticket()
+            logger.info("Got ws ticket — connecting to v2 socket")
+            return f"wss://{WS_HOST_PRIMARY}/?ticket={ticket}"
+        except Exception as e:
+            logger.warning(f"ws-ticket fetch failed ({e}) — v2 without ticket")
+            return f"wss://{WS_HOST_PRIMARY}/"
+    return f"wss://{WS_HOST_FALLBACK}/"
+
+
+def _ws_no_frames_watchdog():
+    """If connected but no price frames within WS_WATCHDOG_INTERVAL:
+    - cycle to the next subscribe schema and reconnect;
+    - after WS_NO_FRAMES_LIMIT cycles, switch hosts (v2 <-> fallback)."""
+    global _ws_sub_index, _ws_fail_count, _ws_host
+    while True:
+        time.sleep(WS_WATCHDOG_INTERVAL)
+        with _ws_lock:
+            got_frames = (time.time() - _ws_recv_ts) < WS_WATCHDOG_INTERVAL \
+                and _ws_price is not None
+            fails = _ws_fail_count
+        if got_frames:
+            continue
+        _ws_fail_count = fails + 1
+        _ws_sub_index += 1
+        logger.warning(
+            f"No price frames ({_ws_fail_count}) — cycling subscribe schema "
+            f"#{_ws_sub_index % (1 + len(BRTI_WS_SUBSCRIBE_ALTS))}"
+        )
+        if _ws_fail_count >= WS_NO_FRAMES_LIMIT:
+            # v2 not delivering — switch to the proven fallback host
+            # (or back to v2 if the fallback itself ever fails)
+            new_host = "v2" if _ws_host == "fallback" else "fallback"
+            logger.warning(
+                f"Switching ws host: {_ws_host} -> {new_host} "
+                f"({WS_HOST_PRIMARY if new_host == 'v2' else WS_HOST_FALLBACK})"
+            )
+            _ws_host = new_host
+            _ws_fail_count = 0
+        # close the active socket; _ws_loop reconnects with new schema/host
+        try:
+            if _ws_app_ref:
+                _ws_app_ref.close()
+        except Exception:
+            pass
+
+
 def _ws_loop():
+    global _ws_app_ref, _ws_host
+    _ws_host = "v2"  # start on v2; watchdog can demote to fallback
     backoff = 3
     while True:
+        url = _connect_url()
+        _ws_app_ref = ws = websocket.WebSocketApp(
+            url,
+            header=["Origin: https://polymarket.com", "User-Agent: Mozilla/5.0"],
+            on_open=_ws_on_open,
+            on_message=_ws_on_message,
+            on_error=lambda ws, e: logger.warning(f"price ws error: {e}"),
+            on_close=lambda ws, c, m: logger.info("price ws closed — reconnecting"),
+        )
         try:
-            ws = websocket.WebSocketApp(
-                BRTI_WS_URL,
-                header=["Origin: https://polymarket.com", "User-Agent: Mozilla/5.0"],
-                on_open=_ws_on_open,
-                on_message=_ws_on_message,
-                on_error=lambda ws, e: logger.warning(f"price ws error: {e}"),
-                on_close=lambda ws, c, m: logger.info("price ws closed — reconnecting"),
-            )
             ws.run_forever(ping_interval=20, ping_timeout=10)
         except Exception as e:
             logger.warning(f"price ws crashed: {e} — restarting")
         time.sleep(backoff)
         backoff = min(backoff * 2, 60)
-        backoff = 3  # reset after a clean run
 
 
 def _start_ws_keeper():
     threading.Thread(target=_ws_loop, daemon=True).start()
-    logger.info(f"Polymarket live price ws keeper started: {BRTI_WS_URL}")
+    threading.Thread(target=_ws_no_frames_watchdog, daemon=True).start()
+    logger.info(
+        f"Polymarket live price ws keeper started "
+        f"(primary: {WS_HOST_PRIMARY}, fallback: {WS_HOST_FALLBACK})"
+    )
 
 
 def _ws_fresh_price(max_age=WS_FRESH_MAX_AGE):
@@ -458,12 +565,10 @@ def _brti_live():
     # 1) Polymarket's own displayed stream — tick-for-tick identical
     ws_price = _ws_fresh_price()
     if ws_price is not None:
-        return (
-            ws_price, "Polymarket live ws (chainlink 60s twap)",
-            composite, ws_price, candle_anchor,
-        )
+        mode = f"Polymarket live ws [{_ws_host}] (chainlink 60s twap)"
+        return ws_price, mode, composite, ws_price, candle_anchor
 
-    logger.info("ws stale/unavailable — using fallback price source')
+    logger.info("ws stale/unavailable — using fallback price source")
 
     # 2) Direct HTTP BRTI endpoint if available and sane
     direct = _brti_direct_price()
@@ -847,11 +952,11 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
         if s["flip_risk"] and rec != "SKIP":
             edge += " | ⚠️ Binance↔BRTI divergence exceeds the delta — cross-feed flip risk"
 
-        secs_left = int(_seconds_to_close())
+       _secs_left = int(_seconds_to_close())
         unsure = (rec != "SKIP") and (conf < CONFIRM_THRESHOLD or s["flip_risk"])
 
         if unsure:
-            confirm_in = secs_left - CONFIRM_AT
+            confirm_in = _secs_left - CONFIRM_AT
             if confirm_in > 5:
                 context.job_queue.run_once(
                     polymarket_confirm,
@@ -861,7 +966,7 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
 
         if rec == "SKIP":
             msg = (
-                f"🟣 <b>POLYMARKET 1️⃣ — {secs_left//60}m{secs_left%60:02d}s to close</b>\n"
+                f"🟣 <b>POLYMARKET 1️⃣ — {_secs_left//60}m{_secs_left%60:02d}s to close</b>\n"
                 f"━━━━━━━━━━━━━━━\n"
                 f"💵 ${s['price']:,.2f} | Reference: ${s['open_price']:,.2f}\n"
                 f"📊 Delta: {delta:+.4f}% | ⚡ Momentum: {momentum:+,.2f}\n\n"
@@ -874,7 +979,7 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
                 f"\n\n✅ <b>Confident enough — no confirmation needed.</b>"
             )
             msg = (
-                f"🟣 <b>POLYMARKET 1️⃣ — {secs_left//60}m{secs_left%60:02d}s to close</b>\n"
+                f"🟣 <b>POLYMARKET 1️⃣ — {_secs_left//60}m{_secs_left%60:02d}s to close</b>\n"
                 f"━━━━━━━━━━━━━━━\n"
                 f"💵 ${s['price']:,.2f} | Reference: ${s['open_price']:,.2f}\n"
                 f"📊 Delta: {delta:+.4f}%\n"
@@ -1000,7 +1105,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "⚡ /subscribe — turn ON automatic 5-min window alerts\n"
         "🔕 /unsubscribe — turn them off\n"
         "💵 /price — instant BTC snapshot\n"
-        "🎯 /calibrate POLY_PRICE — teach me Polymarket's live price\n"
+        "🎯 /calibrate POLY_PRICE — tune the fallback price\n"
         "♻️ /resetcal — clear the calibration\n"
         f"ℹ️ /help — how it works"
     )
@@ -1043,13 +1148,13 @@ async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def calibrate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/calibrate <Polymarket's displayed live price> — records the residual
-    bias vs our composite (EMA) and applies it whenever the ws is down."""
+    bias vs our composite (EMA). Only used when the ws is down."""
     global _calib_bps
     if not context.args:
         await update.message.reply_text(
             "Usage: /calibrate 123456.78\n"
             "Paste the exact live BTC price shown on the Polymarket game "
-            "at the moment you send it. Only used when the websocket is down."
+            "at the moment you send it. Only applied to the fallback price."
         )
         return
     try:
@@ -1080,9 +1185,7 @@ async def calibrate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🎯 Calibrated. Offset now {_calib_bps:+.2f} bps "
         f"(≈{raw * _calib_bps / 10_000:+.2f}$ at current price).\n"
-        f"This window's sample was {diff_bps:+.2f} bps. \n"
-        f"(Only applied as the ws-fallback price, not when the live "
-        f"websocket is up.)"
+        f"(Only applied when the live websocket is unavailable.)"
     )
 
 
@@ -1105,8 +1208,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "(UP/DOWN/SKIP with confidence)\n"
         "2️⃣ If unsure → 60s before close I confirm or flag a flip 🚨\n\n"
         "Price source priority:\n"
-        "① <b>Polymarket's own live websocket</b> — tick-for-tick identical "
-        "to the game page's displayed price (chainlink 60s TWAP)\n"
+        "① <b>Polymarket live websocket v2</b> (falls back to their live-data "
+        "socket automatically) — tick-for-tick identical to the game page's "
+        "displayed price (chainlink 60s TWAP)\n"
         "② Direct BRTI endpoint (if configured)\n"
         "③ Volume-weighted 7-venue composite (optionally /calibrate'd)\n\n"
         "<i>Not financial advice.</i>",
@@ -1141,7 +1245,7 @@ def load_subscribers():
 
 def main():
     _load_calib()
-    _start_ws_keeper()   # Polymarket live price websocket starts here
+    _start_ws_keeper()   # v2 websocket + watchdog + fallback host
     load_subscribers()
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 

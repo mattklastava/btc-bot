@@ -36,7 +36,7 @@ from telegram.ext import (
 # ================= CONFIG =================
 TELEGRAM_BOT_TOKEN = os.environ.get(
     "TELEGRAM_BOT_TOKEN",
-    "PASTE_YOUR_TOKEN_HERE"   # fallback for local testing only
+    "9063578295:AAHVDmenJ7KkqX7IkDsdo4B-No3wAfel9-Q"   # fallback for local testing only
 )
 SYMBOL = "BTCUSDT"
 

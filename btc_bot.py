@@ -1,10 +1,13 @@
 """
 Bitcoin Polymarket Predictor Bot
-- /subscribe once → automatic 2-stage Polymarket alerts, forever
+- /subscribe once -> automatic 2-stage Polymarket alerts, forever
 - Target price: CF Benchmarks BRTI (Polymarket's resolution feed).
-  Best case: direct BRTI endpoint (auto-detected or captured via dev tools).
-  Fallback: midpoint composite of BRTI constituent venues, basis-corrected.
-- Binance is kept ONLY as a divergence check (and emergency fallback).
+  Best case: direct BRTI endpoint (captured via dev tools).
+  Default: volume-weighted composite of ALL public BRTI constituent
+  venues (Coinbase, Kraken, Bitstamp, Gemini, itBit, Bitfinex,
+  Binance), 20% per-venue weight cap, fetched in parallel bursts.
+  Optional /calibrate offset removes residual basis vs Polymarket's UI.
+- Binance is kept as a divergence check (it is ALSO an index input).
 """
 
 import asyncio
@@ -12,6 +15,7 @@ import logging
 import os
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 import pandas as pd
@@ -27,18 +31,15 @@ TELEGRAM_BOT_TOKEN = os.environ.get(
 )
 SYMBOL = "BTCUSDT"
 
-# Resolution feed the market settles against. Polymarket's BTC up/down
-# game resolves on the CF BRTI, so this is the target.
+# Resolution feed the market settles against.
 TARGET_SOURCE = "brti"   # only change to "binance" if you trade a
                          # Binance-candle-resolved market instead
 
-# Optional: exact BRTI endpoint. Open https://www.cfbenchmarks.com/data/indices/BRTI
-# (or the Polymarket game page), dev tools → Network, find the live-price request,
-# paste its URL here. Probed first, before the candidates below.
+# Optional: exact BRTI endpoint. Open the Polymarket game page (or
+# https://www.cfbenchmarks.com/data/indices/BRTI), dev tools -> Network,
+# find the live-price request, paste its URL here. Probed first.
 BRTI_DIRECT_URL = os.environ.get("BRTI_DIRECT_URL", "")
 
-# Candidate direct endpoints, tried in order until one returns a plausible
-# BTC price that agrees with the venue composite. The winner is sticky.
 BRTI_CANDIDATE_URLS = [
     BRTI_DIRECT_URL,
     "https://polymarket.com/api/crypto-price?symbol=BTC",
@@ -46,8 +47,18 @@ BRTI_CANDIDATE_URLS = [
     "https://www.cfbenchmarks.com/api/indices/BRTI",
 ]
 
-# Constituent venues used for the composite (LMAX has no public API).
-BRTI_VENUES = ["coinbase", "kraken", "bitstamp"]
+# Venues used for the volume-weighted index composite.
+# LMAX has no public API — /calibrate absorbs its small missing share.
+# BRTI_MAX_VENUE_WEIGHT: per-venue volume-weight cap (BRTI methodology
+# caps any single exchange; tune 0.20-0.60 if residual bias remains).
+BRTI_MAX_VENUE_WEIGHT = 0.35
+
+# How many rapid parallel quote bursts to take (median per venue = noise
+# reduction). 3 bursts x ~0.15s gap; each burst hits all venues at once.
+QUOTE_BURSTS = 3
+
+# Venues used for the candle/open history (all have free 1m klines).
+CANDLE_VENUES = ["coinbase", "kraken", "bitstamp"]
 
 # Strike-style markets: fixed target price (e.g. 104250.50).
 # None = measure delta against the 5-min window's open.
@@ -56,20 +67,18 @@ FIXED_TARGET_PRICE = None
 # On a degraded/proxy source, skip bets when delta is tighter than this (%).
 PROXY_SKIP_DELTA = 0.05
 
-# Direct feed must agree with the composite within this fraction (1%).
-# Wider disagreement = the "direct" value is garbage → use composite.
-DIRECT_COMPOSITE_TOL = 0.01
+# Direct feed must agree with the composite within this fraction (0.3%).
+DIRECT_COMPOSITE_TOL = 0.003
 
-# Binance↔BRTI divergence thresholds (basis points). Divergence that
-# exceeds both the absolute floor AND this multiple of |delta| = flip risk.
+# Binance<->index divergence thresholds (basis points).
 DIVERGENCE_ABS_BPS = 4.0
 DIVERGENCE_FLIP_RISK = 1.25
 
 # Polymarket alert timing
-LEAD_SECONDS_MIN = 180    # earliest auto-alert before window close
-LEAD_SECONDS_MAX = 210    # latest auto-alert before window close
-CONFIRM_AT = 60           # confirmation ping this many secs before close
-CONFIRM_THRESHOLD = 65    # confidence below this = second-guess at 60s
+LEAD_SECONDS_MIN = 180
+LEAD_SECONDS_MAX = 210
+CONFIRM_AT = 60
+CONFIRM_THRESHOLD = 65
 # ======================================================
 
 logging.basicConfig(
@@ -79,18 +88,284 @@ logger = logging.getLogger(__name__)
 
 ALERT_CHAT_IDS = set()
 
-# ---------- DATA FETCHING ----------
+# ---------- LOW-LEVEL HTTP ----------
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 # Binance public market-data mirror — identical data to api.binance.com,
-# but NOT geo-blocked (api.binance.com returns 451 on US/cloud IPs, e.g. Railway).
+# but NOT geo-blocked (api.binance.com returns 451 on US/cloud IPs).
 BINANCE_BASE = "https://data-api.binance.vision"
 
-# Fallback chain if BRTI is completely unavailable.
 SOURCES = ["binance", "coinbase", "kraken"]
 _active_source = None
 
+
+def _jget(url, timeout=3.5):
+    r = requests.get(url, timeout=timeout, headers=HEADERS)
+    r.raise_for_status()
+    return r.json()
+
+
+# ---------- BRTI CONSTITUENT QUOTERS (mid, 24h USD volume) ----------
+
+def _quote_coinbase():
+    j = _jget("https://api.exchange.coinbase.com/products/BTC-USD/ticker")
+    mid = (float(j["bid"]) + float(j["ask"])) / 2.0
+    return mid, float(j.get("volume") or 0) * mid
+
+
+def _quote_kraken():
+    j = _jget("https://api.kraken.com/0/public/Ticker?pair=XBTUSD")
+    r = j["result"]
+    k = r.get("XXBTZUSD") or next(iter(r))
+    mid = (float(r[k]["b"][0]) + float(r[k]["a"][0])) / 2.0
+    return mid, float(r[k]["v"][1]) * mid
+
+
+def _quote_bitstamp():
+    j = _jget("https://www.bitstamp.net/api/v2/ticker/btcusd/")
+    mid = (float(j["bid"]) + float(j["ask"])) / 2.0
+    return mid, float(j.get("volume") or 0) * mid
+
+
+def _quote_gemini():
+    j = _jget("https://api.gemini.com/v1/pubticker/btcusd")
+    mid = (float(j["bid"]) + float(j["ask"])) / 2.0
+    return mid, float(j.get("volume") or 0) * mid
+
+
+def _quote_itbit():
+    j = _jget("https://api.itbit.com/v1/markets/XBTUSD/ticker")
+    mid = (float(j["bid"]) + float(j["ask"])) / 2.0
+    return mid, float(j.get("volume24h") or 0) * mid
+
+
+def _quote_bitfinex():
+    # [SYM, BID, BID_SZ, ASK, ASK_SZ, CHG, REL, LAST, VOL, HI, LO]
+    j = _jget("https://api-pub.bitfinex.com/v2/tickers?symbols=tBTCUSD")
+    row = j[0]
+    mid = (float(row[1]) + float(row[3])) / 2.0
+    return mid, float(row[8]) * mid
+
+
+def _quote_binance():
+    j = _jget(f"{BINANCE_BASE}/api/v3/ticker/24hr?symbol=BTCUSDT")
+    mid = (float(j["bidPrice"]) + float(j["askPrice"])) / 2.0
+    return mid, float(j.get("quoteVolume") or 0)
+
+
+VENUE_QUOTERS = {
+    "coinbase":  _quote_coinbase,
+    "kraken":    _quote_kraken,
+    "bitstamp":  _quote_bitstamp,
+    "gemini":    _quote_gemini,
+    "itbit":     _quote_itbit,
+    "bitfinex":  _quote_bitfinex,
+    "binance":   _quote_binance,
+}
+
+
+def _one_burst():
+    """One simultaneous quote from every venue (~250-400ms total)."""
+    out = {}
+    with ThreadPoolExecutor(max_workers=len(VENUE_QUOTERS)) as ex:
+        futs = {ex.submit(fn): name for name, fn in VENUE_QUOTERS.items()}
+        for f in as_completed(futs):
+            name = futs[f]
+            try:
+                out[name] = f.result(timeout=4)
+            except Exception as e:
+                logger.debug(f"{name} quote burst failed: {e}")
+    return out
+
+
+def _fetch_venue_quotes():
+    """QUOTE_BURSTS rapid bursts; median mid per venue, freshest volume.
+    This kills stale/outlier ticks and matches the 1s BRTI cadence much
+    more closely than one slow sequential sweep."""
+    mids = {n: [] for n in VENUE_QUOTERS}
+    vols = {}
+    for i in range(QUOTE_BURSTS):
+        if i:
+            time.sleep(0.15)
+        burst = _one_burst()
+        for name, (mid, vol) in burst.items():
+            mids[name].append(mid)
+            vols[name] = vol
+    quotes = {
+        n: (sorted(m)[len(m) // 2], vols.get(n, 0.0))
+        for n, m in mids.items() if m
+    }
+    if not quotes:
+        raise RuntimeError("no venue quotes available")
+    return quotes
+
+
+def _capped_volume_weights(vols):
+    """Volume shares with a per-venue cap (water-filling), per BRTI
+    methodology: no single exchange dominates the index."""
+    cap = BRTI_MAX_VENUE_WEIGHT
+    total = float(sum(vols.values())) or 1.0
+    w = {n: v / total for n, v in vols.items()}
+    for _ in range(50):
+        over = [n for n in w if w[n] > cap + 1e-9]
+        if not over:
+            break
+        excess = sum(w[n] - cap for n in over)
+        for n in over:
+            w[n] = cap
+        live = sum(v for n, v in w.items() if v < cap)
+        if live <= 0:
+            break
+        for n in w:
+            if w[n] < cap:
+                w[n] += excess * (w[n] / live)
+    return w
+
+
+def _index_from_quotes(quotes):
+    vols = {n: max(v, 1.0) for n, (m, v) in quotes.items()}
+    w = _capped_volume_weights(vols)
+    return sum(w[n] * quotes[n][0] for n in quotes)
+
+
+def _candle_anchor_from_quotes(quotes):
+    """Equal-weight level of the candle venues, measured in the SAME burst.
+    Used to basis-shift the candle history onto the index level."""
+    vals = [quotes[n][0] for n in CANDLE_VENUES if n in quotes]
+    if not vals:
+        return None
+    return sum(vals) / len(vals)
+
+
+# ---------- CALIBRATION (residual bias vs Polymarket display) ----------
+
+CALIB_FILE = "brti_calibration.txt"
+_calib_bps = None
+
+
+def _load_calib():
+    global _calib_bps
+    try:
+        with open(CALIB_FILE) as f:
+            _calib_bps = float((f.read().strip() or "0"))
+    except Exception:
+        _calib_bps = 0.0
+
+
+def _apply_calibration(price):
+    global _calib_bps
+    if _calib_bps is None:
+        _load_calib()
+    if not _calib_bps:
+        return price
+    return price * (1.0 + _calib_bps / 10_000.0)
+
+
+# ---------- CF BRTI: DIRECT FEED (auto-detected) ----------
+
+_direct_ok = None
+
+
+def _plausible_btc(v):
+    return v is not None and 1000 < v < 1_000_000
+
+
+def _find_price(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str) and k.lower() in (
+                "price", "value", "index_value", "indexvalue", "last", "close",
+                "brti", "index",
+            ):
+                try:
+                    f = float(v)
+                    if _plausible_btc(f):
+                        return f
+                except ValueError:
+                    pass
+            found = _find_price(v)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_price(v)
+            if found:
+                return found
+    elif isinstance(obj, (int, float)):
+        f = float(obj)
+        if _plausible_btc(f):
+            return f
+    return None
+
+
+def _try_url(url):
+    if not url:
+        return None
+    try:
+        r = requests.get(url, timeout=3, headers=HEADERS)
+        r.raise_for_status()
+        try:
+            return _find_price(r.json())
+        except ValueError:
+            return None
+    except Exception as e:
+        logger.debug(f"BRTI candidate {url} failed: {e}")
+        return None
+
+
+def _brti_direct_price():
+    global _direct_ok
+
+    if _direct_ok is not None:
+        v = _try_url(BRTI_CANDIDATE_URLS[_direct_ok])
+        if v:
+            return v
+        _direct_ok = None
+
+    for i, url in enumerate(BRTI_CANDIDATE_URLS):
+        v = _try_url(url)
+        if v:
+            _direct_ok = i
+            logger.info(f"BRTI direct endpoint active: {url}")
+            return v
+    return None
+
+
+# ---------- LIVE INDEX ----------
+
+def _brti_live():
+    """Returns (price, mode, composite_raw, direct, candle_anchor).
+    price = calibrated index value (or exact direct BRTI when available)."""
+    quotes = _fetch_venue_quotes()
+    composite = _index_from_quotes(quotes)
+    candle_anchor = _candle_anchor_from_quotes(quotes)
+    direct = _brti_direct_price()
+
+    if direct is not None:
+        if abs(direct - composite) / composite <= DIRECT_COMPOSITE_TOL:
+            return direct, "BRTI direct", composite, direct, candle_anchor
+        logger.warning(
+            f"BRTI direct {direct:,.2f} implausible vs composite "
+            f"{composite:,.2f} — using composite"
+        )
+
+    calibrated = _apply_calibration(composite)
+    mode = (
+        f"vw-composite(x{len(quotes)}, "
+        f"{int(BRTI_MAX_VENUE_WEIGHT*100)}% cap"
+        + (f", calib {_calib_bps:+.1f}bps" if _calib_bps else "")
+        + ")"
+    )
+    return calibrated, mode, composite, None, candle_anchor
+
+
+def _current_raw_composite():
+    """Uncalibrated composite — used by /calibrate to measure bias."""
+    return _index_from_quotes(_fetch_venue_quotes())
+
+
+# ---------- CANDLE / WINDOW-OPEN HISTORY (klines) ----------
 
 def _binance_klines(symbol, interval, limit):
     url = f"{BINANCE_BASE}/api/v3/klines"
@@ -121,7 +396,6 @@ def _coinbase_klines(symbol, interval, limit):
     )
     r = requests.get(url, timeout=8, headers=HEADERS)
     r.raise_for_status()
-    # Coinbase returns newest FIRST — reverse it
     data = list(reversed(r.json()))[-limit:]
     df = pd.DataFrame(data, columns=["time", "low", "high", "open", "close", "volume"])
     for col in ("open", "high", "low", "close"):
@@ -141,7 +415,7 @@ def _kraken_klines(symbol, interval, limit):
     gran = {"5m": 5, "1m": 1}[interval]
     url = "https://api.kraken.com/0/public/OHLC"
     params = {"pair": "XBTUSD", "interval": gran}
-    r = requests.get(url, params=params, timeout=8, headers=HEADERS)
+    r = requests.get(url, timeout=8, headers=HEADERS)
     r.raise_for_status()
     result = r.json()["result"]
     key = [k for k in result if k != "last"][0]
@@ -168,7 +442,7 @@ def _bitstamp_klines(symbol, interval, limit):
     step = {"5m": 300, "1m": 60}[interval]
     url = "https://www.bitstamp.net/api/v2/ohlc/btcusd/"
     params = {"step": step, "limit": limit}
-    r = requests.get(url, params=params, timeout=8, headers=HEADERS)
+    r = requests.get(url, timeout=8, headers=HEADERS)
     r.raise_for_status()
     df = pd.DataFrame(r.json()["data"])
     for col in ("open", "high", "low", "close"):
@@ -195,7 +469,6 @@ _TIME_COL = {"coinbase": "time", "kraken": "time", "bitstamp": "timestamp"}
 
 
 def _get(source, kind, symbol, interval, limit, retries=2):
-    """Try a source with retries. kind = 'klines' or 'price'."""
     fn = _SOLVERS[source][0] if kind == "klines" else _SOLVERS[source][1]
     last_err = None
     for attempt in range(retries + 1):
@@ -244,173 +517,37 @@ def get_current_price(symbol):
     raise RuntimeError(f"All data sources failed for price: {last_err}")
 
 
-# ---------- CF BRTI: DIRECT FEED (auto-detected) ----------
-
-_direct_ok = None  # sticky index into BRTI_CANDIDATE_URLS once one works
-
-
-def _plausible_btc(v):
-    return v is not None and 1000 < v < 1_000_000
-
-
-def _find_price(obj):
-    """Recursive search for a plausible BTC index value in any JSON."""
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if isinstance(v, str) and k.lower() in (
-                "price", "value", "index_value", "indexvalue", "last", "close",
-                "brti", "index",
-            ):
-                try:
-                    f = float(v)
-                    if _plausible_btc(f):
-                        return f
-                except ValueError:
-                    pass
-            found = _find_price(v)
-            if found:
-                return found
-    elif isinstance(obj, list):
-        for v in obj:
-            found = _find_price(v)
-            if found:
-                return found
-    elif isinstance(obj, (int, float)):
-        f = float(obj)
-        if _plausible_btc(f):
-            return f
-    return None
-
-
-def _try_url(url):
-    if not url:
-        return None
-    try:
-        r = requests.get(url, timeout=4, headers=HEADERS)
-        r.raise_for_status()
-        try:
-            return _find_price(r.json())
-        except ValueError:
-            return None
-    except Exception as e:
-        logger.debug(f"BRTI candidate {url} failed: {e}")
-        return None
-
-
-def _brti_direct_price():
-    """Try to read the exact published BRTI. Sticky known-good endpoint."""
-    global _direct_ok
-
-    if _direct_ok is not None:
-        v = _try_url(BRTI_CANDIDATE_URLS[_direct_ok])
-        if v:
-            return v
-        _direct_ok = None  # it stopped working — re-probe next call
-
-    for i, url in enumerate(BRTI_CANDIDATE_URLS):
-        v = _try_url(url)
-        if v:
-            _direct_ok = i
-            logger.info(f"BRTI direct endpoint active: {url}")
-            return v
-    return None
-
-
-# ---------- CF BRTI: VENUE MIDPOINT COMPOSITE ----------
-
-def _coinbase_mid():
-    url = "https://api.exchange.coinbase.com/products/BTC-USD/ticker"
-    j = requests.get(url, timeout=8, headers=HEADERS).json()
-    return (float(j["bid"]) + float(j["ask"])) / 2
-
-
-def _kraken_mid():
-    url = "https://api.kraken.com/0/public/Ticker?pair=XBTUSD"
-    result = requests.get(url, timeout=8, headers=HEADERS).json()["result"]
-    key = list(result.keys())[0]
-    return (float(result[key]["b"][0]) + float(result[key]["a"][0])) / 2
-
-
-def _bitstamp_mid():
-    url = "https://www.bitstamp.net/api/v2/ticker/btcusd/"
-    j = requests.get(url, timeout=8, headers=HEADERS).json()
-    return (float(j["bid"]) + float(j["ask"])) / 2
-
-
-_VENUE_MIDS = {
-    "coinbase": _coinbase_mid,
-    "kraken": _kraken_mid,
-    "bitstamp": _bitstamp_mid,
-}
-
-
-def _venue_mid(venue):
-    """Quote midpoint (what BRTI actually aggregates). Falls back to
-    last-trade price if the book fetch fails."""
-    try:
-        return _VENUE_MIDS[venue]()
-    except Exception as e:
-        logger.warning(f"{venue} midpoint failed ({e}) — using last trade")
-        return _SOLVERS[venue][1](SYMBOL)
-
-
-def _brti_composite_now():
-    vals = []
-    for venue in BRTI_VENUES:
-        try:
-            vals.append(_venue_mid(venue))
-        except Exception as e:
-            logger.warning(f"BRTI venue {venue} failed: {e}")
-    if not vals:
-        return None
-    return sum(vals) / len(vals)
-
-
-def _brti_live():
-    """Live BRTI: direct feed if available and sane, else midpoint composite.
-    Returns (price, mode, composite_or_None, direct_or_None)."""
-    composite = _brti_composite_now()
-    direct = _brti_direct_price()
-
-    if direct is not None:
-        if composite is None or abs(direct - composite) / composite <= DIRECT_COMPOSITE_TOL:
-            return direct, "BRTI direct", composite, direct
-        logger.warning(
-            f"BRTI direct {direct:,.2f} implausible vs composite {composite:,.2f} "
-            f"— using composite"
-        )
-
-    if composite is not None:
-        mode = "composite(" + "+".join(v.upper() for v in BRTI_VENUES) + " mid)"
-        return composite, mode, composite, None
-
-    raise RuntimeError("no BRTI data available (direct and composite both failed)")
-
-
 def _brti_composite_parts():
-    """Window-open price and 1m close series, averaged across constituent
-    venues, timestamp-aligned so candles are truly comparable."""
+    """Window-open price and 1m close series across the candle venues,
+    timestamp-aligned. Level-biased; corrected by the caller."""
     now = int(time.time())
     win_start = now - (now % 300)
 
-    open_vals = []
-    per_ts = {}  # epoch-second -> [close per venue]
-    for venue in BRTI_VENUES:
+    def _venue_history(venue):
+        open_val, minute_closes = None, []
         tcol = _TIME_COL[venue]
         kfn = _SOLVERS[venue][0]
         try:
             df5 = kfn(SYMBOL, "5m", 2)
             rows = df5[df5[tcol] == win_start]
             if not rows.empty:
-                open_vals.append(float(rows.iloc[-1]["open"]))
+                open_val = float(rows.iloc[-1]["open"])
         except Exception as e:
             logger.warning(f"BRTI venue {venue} 5m klines failed: {e}")
         try:
             df1 = kfn(SYMBOL, "1m", 10)
-            for _, row in df1.iterrows():
-                per_ts.setdefault(int(row[tcol]), []).append(float(row["close"]))
+            minute_closes = [(int(r[tcol]), float(r["close"])) for _, r in df1.iterrows()]
         except Exception as e:
             logger.warning(f"BRTI venue {venue} 1m klines failed: {e}")
+        return open_val, minute_closes
+
+    open_vals, per_ts = [], {}
+    with ThreadPoolExecutor(max_workers=len(CANDLE_VENUES)) as ex:
+        for open_val, closes in ex.map(_venue_history, CANDLE_VENUES):
+            if open_val is not None:
+                open_vals.append(open_val)
+            for ts, c in closes:
+                per_ts.setdefault(ts, []).append(c)
 
     if not open_vals:
         raise RuntimeError("no venue had the current window's open")
@@ -418,17 +555,18 @@ def _brti_composite_parts():
         raise RuntimeError("insufficient 1m history across BRTI venues")
 
     open_price = sum(open_vals) / len(open_vals)
-    closes = [
-        sum(v) / len(v) for _, v in sorted(per_ts.items())
-    ][-8:]
+    closes = [sum(v) / len(v) for _, v in sorted(per_ts.items())][-8:]
     return open_price, closes
 
 
 # ---------- SHARED SNAPSHOT ----------
 
 def _finish_snapshot(base, ref_price, price, closes, brti_price, binance_price):
-    """Common stats + divergence math."""
     delta = (price - ref_price) / ref_price * 100
+
+    if FIXED_TARGET_PRICE is not None:
+        ref_price = FIXED_TARGET_PRICE
+        delta = (price - ref_price) / ref_price * 100
 
     series = closes + [price]
     if len(series) < 4:
@@ -460,15 +598,16 @@ def _finish_snapshot(base, ref_price, price, closes, brti_price, binance_price):
 
 
 def _snapshot_brti():
-    open_price, closes = _brti_composite_parts()
-    price, mode, composite, direct = _brti_live()
+    # 1) Fresh live index (parallel burst across all constituents)
+    price, mode, composite, direct, candle_anchor = _brti_live()
 
-    # Basis correction: if we have the real index, shift the composite-derived
-    # window open and candle series onto BRTI levels using the live offset.
-    # (Composite venues can trade systematically off the index level; this
-    # removes that bias from the open/candles while keeping their shape.)
-    if direct is not None and composite is not None:
-        offset = direct - composite
+    # 2) Candle history (parallel across candle venues)
+    open_price, closes = _brti_composite_parts()
+
+    # 3) Basis-shift the candle series onto the index level so the open,
+    #    the closes, and the live price all share one level.
+    if candle_anchor is not None:
+        offset = (direct if direct is not None else price) - candle_anchor
         open_price += offset
         closes = [c + offset for c in closes]
 
@@ -490,7 +629,7 @@ def _snapshot_binance():
     df1 = fetch_klines(SYMBOL, "1m", limit=8)
     closes = df1["close"].tolist()
     try:
-        price, _, _, _ = _brti_live()
+        price, _, _, _, _ = _brti_live()
     except Exception:
         price = None
     return _finish_snapshot(
@@ -513,8 +652,6 @@ def _snapshot():
 
 
 async def _snapshot_async():
-    """Run the blocking snapshot fetch in a thread so we never stall
-    the event loop (Telegram updates, other commands)."""
     return await asyncio.to_thread(_snapshot)
 
 
@@ -522,7 +659,7 @@ def _source_line(s):
     line = f"📡 Target: {s['source']}"
     if s.get("divergence_bps") is not None:
         line += (
-            f"\n🟣 BRTI ${s['brti_price']:,.2f} | Binance ${s['binance_price']:,.2f}"
+            f"\n🟣 Index ${s['brti_price']:,.2f} | Binance ${s['binance_price']:,.2f}"
             f" (Δ {s['divergence_bps']:+.1f} bps)"
         )
     if not s.get("on_target", True):
@@ -572,12 +709,10 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
             rec, conf = "SKIP", 50
             edge = "🤷 Choppy — no edge this window"
 
-        # Degraded source + tight delta = no bet
         if rec != "SKIP" and not on_target and abs(delta) < PROXY_SKIP_DELTA:
             rec, conf = "SKIP", 50
             edge = "🫤 Too close to call on a proxy price source"
 
-        # Cross-feed divergence bigger than the delta itself → true coin-flip
         if s["flip_risk"] and rec != "SKIP":
             edge += " | ⚠️ Binance↔BRTI divergence exceeds the delta — cross-feed flip risk"
 
@@ -727,7 +862,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "👋 Welcome to the Bitcoin Polymarket Predictor!\n\n"
         "⚡ /subscribe — turn ON automatic 5-min window alerts\n"
         "🔕 /unsubscribe — turn them off\n"
-        f"💵 /price — instant BTC snapshot\n"
+        "💵 /price — instant BTC snapshot\n"
+        "🎯 /calibrate POLY_PRICE — teach me Polymarket's live price\n"
+        "♻️ /resetcal — clear the calibration\n"
         f"ℹ️ /help — how it works"
     )
 
@@ -767,6 +904,63 @@ async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Error fetching data.")
 
 
+async def calibrate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/calibrate <Polymarket's displayed live price> — records the residual
+    bias vs our composite (EMA) and applies it from now on."""
+    global _calib_bps
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: /calibrate 123456.78\n"
+            "Paste the exact live BTC price shown on the Polymarket game "
+            "at the moment you send it. Do it 2-3 times across a few "
+            "windows for best results."
+        )
+        return
+    try:
+        observed = float(context.args[0].replace(",", "").replace("$", ""))
+    except ValueError:
+        await update.message.reply_text("Couldn't parse that price.")
+        return
+    try:
+        raw = await asyncio.to_thread(_current_raw_composite)
+    except Exception:
+        await update.message.reply_text("⚠️ Couldn't fetch composite.")
+        return
+    diff_bps = (observed - raw) / raw * 10_000.0
+    if abs(diff_bps) > 50:  # >0.5% = stale paste or typo
+        await update.message.reply_text(
+            f"That's {diff_bps:+.1f} bps ({observed - raw:+,.2f}$) off my composite — "
+            f"too much for calibration. Send it again closer to real time."
+        )
+        return
+    if _calib_bps is None:
+        _load_calib()
+    _calib_bps = 0.5 * _calib_bps + 0.5 * diff_bps
+    try:
+        with open(CALIB_FILE, "w") as f:
+            f.write(str(_calib_bps))
+    except Exception as e:
+        logger.warning(f"Couldn't save calibration: {e}")
+    await update.message.reply_text(
+        f"🎯 Calibrated. Offset now {_calib_bps:+.2f} bps "
+        f"(≈{raw * _calib_bps / 10_000:+.2f}$ at current price).\n"
+        f"This window's sample was {diff_bps:+.2f} bps "
+        f"({observed - raw:+,.2f}$). Send more samples in later windows "
+        f"to tighten it."
+    )
+
+
+async def resetcal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global _calib_bps
+    _calib_bps = 0.0
+    try:
+        with open(CALIB_FILE, "w") as f:
+            f.write("0")
+    except Exception:
+        pass
+    await update.message.reply_text("♻️ Calibration reset to 0.")
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🤖 <b>How I work:</b>\n"
@@ -775,10 +969,11 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "(UP/DOWN/SKIP with confidence)\n"
         "2️⃣ If unsure → 60s before close I confirm or flag a flip 🚨\n\n"
         "Resolution target: <b>CF BRTI</b> (Polymarket's feed).\n"
-        "Best case: direct BRTI endpoint. Fallback: midpoint composite of\n"
-        "Coinbase/Kraken/Bitstamp, basis-corrected to the index level.\n"
-        "I also track Binance↔BRTI divergence and flag windows where the\n"
-        "feeds disagree on direction.\n\n"
+        "I build it from ALL public BRTI constituent venues "
+        "(Coinbase, Kraken, Bitstamp, Gemini, itBit, Bitfinex, Binance),\n"
+        "volume-weighted with a per-venue cap, fetched in parallel bursts.\n"
+        "Got a real BRTI endpoint? Set BRTI_DIRECT_URL and I'll use it raw.\n"
+        "Any residual bias → /calibrate with Polymarket's displayed price.\n\n"
         "<i>Not financial advice.</i>",
         parse_mode="HTML",
     )
@@ -806,6 +1001,7 @@ def load_subscribers():
 # ---------- MAIN ----------
 
 def main():
+    _load_calib()
     load_subscribers()
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
@@ -813,9 +1009,11 @@ def main():
     app.add_handler(CommandHandler("subscribe", subscribe))
     app.add_handler(CommandHandler("unsubscribe", unsubscribe))
     app.add_handler(CommandHandler("price", price_cmd))
+    app.add_handler(CommandHandler("calibrate", calibrate_cmd))
+    app.add_handler(CommandHandler("resetcal", resetcal_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
 
-    schedule_polymarket(app)  # fully automatic alerts start immediately
+    schedule_polymarket(app)
 
     logger.info("Bot is running...")
     app.run_polling()

@@ -1,24 +1,29 @@
 """
 Bitcoin Polymarket Predictor Bot
 - /subscribe once -> automatic 2-stage Polymarket alerts, forever
-- Target price: CF Benchmarks BRTI (Polymarket's resolution feed).
-  Best case: direct BRTI endpoint (captured via dev tools).
-  Default: volume-weighted composite of ALL public BRTI constituent
-  venues (Coinbase, Kraken, Bitstamp, Gemini, itBit, Bitfinex,
-  Binance), 20% per-venue weight cap, fetched in parallel bursts.
-  Optional /calibrate offset removes residual basis vs Polymarket's UI.
+- PRICE SOURCE PRIORITY:
+    1. Polymarket's own live websocket (wss://ws-live-data.polymarket.com,
+       channel price.crypto.twap, chainlink 60s TWAP) — tick-for-tick
+       identical to what the game page displays.
+    2. Direct BRTI HTTP endpoint (BRTI_DIRECT_URL) if available.
+    3. Volume-weighted composite of public BRTI constituent venues
+       (Coinbase, Kraken, Bitstamp, Gemini, itBit, Bitfinex, Binance),
+       per-venue weight cap, optionally calibrated via /calibrate.
 - Binance is kept as a divergence check (it is ALSO an index input).
 """
 
 import asyncio
+import json
 import logging
 import os
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 import pandas as pd
+import websocket  # pip install websocket-client
 
 from telegram import Update
 from telegram.ext import (
@@ -35,11 +40,18 @@ SYMBOL = "BTCUSDT"
 TARGET_SOURCE = "brti"   # only change to "binance" if you trade a
                          # Binance-candle-resolved market instead
 
-# Optional: exact BRTI endpoint. Open the Polymarket game page (or
-# https://www.cfbenchmarks.com/data/indices/BRTI), dev tools -> Network,
-# find the live-price request, paste its URL here. Probed first.
-BRTI_DIRECT_URL = os.environ.get("BRTI_DIRECT_URL", "")
+# ---- PRIMARY: Polymarket's own live price websocket ----
+# The exact subscription captured from the game page (DevTools).
+BRTI_WS_URL = "wss://ws-live-data.polymarket.com/"
+BRTI_WS_SUBSCRIBE = json.dumps({
+    "channel": "price.crypto.twap",
+    "filter": {"symbol": "btcusd", "window_seconds": 60, "provider": "chainlink"},
+})
+# A ws frame is considered fresh if received within this many seconds.
+WS_FRESH_MAX_AGE = 10
 
+# ---- Fallback 1: direct BRTI HTTP endpoint (optional) ----
+BRTI_DIRECT_URL = os.environ.get("BRTI_DIRECT_URL", "")
 BRTI_CANDIDATE_URLS = [
     BRTI_DIRECT_URL,
     "https://polymarket.com/api/crypto-price?symbol=BTC",
@@ -47,17 +59,10 @@ BRTI_CANDIDATE_URLS = [
     "https://www.cfbenchmarks.com/api/indices/BRTI",
 ]
 
-# Venues used for the volume-weighted index composite.
+# ---- Fallback 2: volume-weighted venue composite ----
 # LMAX has no public API — /calibrate absorbs its small missing share.
-# BRTI_MAX_VENUE_WEIGHT: per-venue volume-weight cap (BRTI methodology
-# caps any single exchange; tune 0.20-0.60 if residual bias remains).
 BRTI_MAX_VENUE_WEIGHT = 0.35
-
-# How many rapid parallel quote bursts to take (median per venue = noise
-# reduction). 3 bursts x ~0.15s gap; each burst hits all venues at once.
 QUOTE_BURSTS = 3
-
-# Venues used for the candle/open history (all have free 1m klines).
 CANDLE_VENUES = ["coinbase", "kraken", "bitstamp"]
 
 # Strike-style markets: fixed target price (e.g. 104250.50).
@@ -67,7 +72,7 @@ FIXED_TARGET_PRICE = None
 # On a degraded/proxy source, skip bets when delta is tighter than this (%).
 PROXY_SKIP_DELTA = 0.05
 
-# Direct feed must agree with the composite within this fraction (0.3%).
+# Direct HTTP feed must agree with the composite within this fraction.
 DIRECT_COMPOSITE_TOL = 0.003
 
 # Binance<->index divergence thresholds (basis points).
@@ -106,7 +111,112 @@ def _jget(url, timeout=3.5):
     return r.json()
 
 
-# ---------- BRTI CONSTITUENT QUOTERS (mid, 24h USD volume) ----------
+# =====================================================================
+# PRIMARY SOURCE: POLYMARKET LIVE PRICE WEBSOCKET
+# =====================================================================
+
+_ws_price = None
+_ws_price_ts = 0.0  # epoch secs derived from the frame's own timestamp
+_ws_recv_ts = 0.0   # epoch secs when we last received a frame
+_ws_lock = threading.Lock()
+
+
+def _parse_price_frame(message):
+    """Parse Polymarket's price.crypto.twap frames:
+    {"full_accuracy_value": "47524.09...", "source": "chainlink",
+     "symbol": "btcusd", "timestamp": 1796933104000,
+     "value": 47524.09..., "window_seconds": 60}
+    Ignores everything else (acks, activity/trades frames, etc.)."""
+    try:
+        data = json.loads(message)
+    except (ValueError, TypeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+
+    # Only accept the price channel we subscribed to
+    if data.get("symbol", "").lower() != "btcusd":
+        return None, None
+
+    # Prefer full-precision string, fall back to numeric value
+    p = None
+    for key in ("full_accuracy_value", "value", "price"):
+        if key in data:
+            try:
+                cand = float(data[key])
+                if 1000 < cand < 1_000_000:
+                    p = cand
+                    break
+            except (TypeError, ValueError):
+                continue
+    ts_ms = data.get("timestamp")
+    return p, ts_ms
+
+
+def _ws_on_message(ws, message):
+    global _ws_price, _ws_price_ts, _ws_recv_ts
+    p, ts_ms = _parse_price_frame(message)
+    if p is None:
+        return
+    with _ws_lock:
+        _ws_price = p
+        _ws_price_ts = (ts_ms / 1000.0) if ts_ms else time.time()
+        _ws_recv_ts = time.time()
+
+
+def _ws_on_open(ws):
+    logger.info("Polymarket live price ws connected")
+    for attempt in range(3):
+        try:
+            ws.send(BRTI_WS_SUBSCRIBE)
+            return
+        except Exception as e:
+            logger.warning(f"WS subscribe send failed: {e}")
+            time.sleep(1)
+
+
+def _ws_loop():
+    backoff = 3
+    while True:
+        try:
+            ws = websocket.WebSocketApp(
+                BRTI_WS_URL,
+                header=["Origin: https://polymarket.com", "User-Agent: Mozilla/5.0"],
+                on_open=_ws_on_open,
+                on_message=_ws_on_message,
+                on_error=lambda ws, e: logger.warning(f"price ws error: {e}"),
+                on_close=lambda ws, c, m: logger.info("price ws closed — reconnecting"),
+            )
+            ws.run_forever(ping_interval=20, ping_timeout=10)
+        except Exception as e:
+            logger.warning(f"price ws crashed: {e} — restarting")
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 60)
+        backoff = 3  # reset after a clean run
+
+
+def _start_ws_keeper():
+    threading.Thread(target=_ws_loop, daemon=True).start()
+    logger.info(f"Polymarket live price ws keeper started: {BRTI_WS_URL}")
+
+
+def _ws_fresh_price(max_age=WS_FRESH_MAX_AGE):
+    """Fresh = received <10s ago AND the frame's own timestamp <60s old."""
+    with _ws_lock:
+        p, ts, recv = _ws_price, _ws_price_ts, _ws_recv_ts
+    if p is None:
+        return None
+    now = time.time()
+    if (now - recv) > max_age:
+        return None
+    if (now - ts) > 60:  # frame's own timestamp — catches a stalled feed
+        return None
+    return p
+
+
+# =====================================================================
+# FALLBACK 2: VENUE QUOTES (mid + 24h volume, parallel bursts)
+# =====================================================================
 
 def _quote_coinbase():
     j = _jget("https://api.exchange.coinbase.com/products/BTC-USD/ticker")
@@ -180,9 +290,7 @@ def _one_burst():
 
 
 def _fetch_venue_quotes():
-    """QUOTE_BURSTS rapid bursts; median mid per venue, freshest volume.
-    This kills stale/outlier ticks and matches the 1s BRTI cadence much
-    more closely than one slow sequential sweep."""
+    """QUOTE_BURSTS rapid bursts; median mid per venue, freshest volume."""
     mids = {n: [] for n in VENUE_QUOTERS}
     vols = {}
     for i in range(QUOTE_BURSTS):
@@ -231,14 +339,16 @@ def _index_from_quotes(quotes):
 
 def _candle_anchor_from_quotes(quotes):
     """Equal-weight level of the candle venues, measured in the SAME burst.
-    Used to basis-shift the candle history onto the index level."""
+    Used to basis-shift the candle history onto the live price level."""
     vals = [quotes[n][0] for n in CANDLE_VENUES if n in quotes]
     if not vals:
         return None
     return sum(vals) / len(vals)
 
 
-# ---------- CALIBRATION (residual bias vs Polymarket display) ----------
+# =====================================================================
+# CALIBRATION (residual bias vs Polymarket display)
+# =====================================================================
 
 CALIB_FILE = "brti_calibration.txt"
 _calib_bps = None
@@ -262,7 +372,9 @@ def _apply_calibration(price):
     return price * (1.0 + _calib_bps / 10_000.0)
 
 
-# ---------- CF BRTI: DIRECT FEED (auto-detected) ----------
+# =====================================================================
+# FALLBACK 1: DIRECT BRTI HTTP ENDPOINT (auto-detected)
+# =====================================================================
 
 _direct_ok = None
 
@@ -332,16 +444,29 @@ def _brti_direct_price():
     return None
 
 
-# ---------- LIVE INDEX ----------
+# =====================================================================
+# LIVE INDEX — priority: websocket > direct HTTP > calibrated composite
+# =====================================================================
 
 def _brti_live():
-    """Returns (price, mode, composite_raw, direct, candle_anchor).
-    price = calibrated index value (or exact direct BRTI when available)."""
+    """Returns (price, mode, composite_raw, direct, candle_anchor)."""
+    # Composite is always built — needed for candle anchoring + sanity checks
     quotes = _fetch_venue_quotes()
     composite = _index_from_quotes(quotes)
     candle_anchor = _candle_anchor_from_quotes(quotes)
-    direct = _brti_direct_price()
 
+    # 1) Polymarket's own displayed stream — tick-for-tick identical
+    ws_price = _ws_fresh_price()
+    if ws_price is not None:
+        return (
+            ws_price, "Polymarket live ws (chainlink 60s twap)",
+            composite, ws_price, candle_anchor,
+        )
+
+    logger.info("ws stale/unavailable — using fallback price source')
+
+    # 2) Direct HTTP BRTI endpoint if available and sane
+    direct = _brti_direct_price()
     if direct is not None:
         if abs(direct - composite) / composite <= DIRECT_COMPOSITE_TOL:
             return direct, "BRTI direct", composite, direct, candle_anchor
@@ -350,10 +475,10 @@ def _brti_live():
             f"{composite:,.2f} — using composite"
         )
 
+    # 3) Calibrated volume-weighted composite
     calibrated = _apply_calibration(composite)
     mode = (
-        f"vw-composite(x{len(quotes)}, "
-        f"{int(BRTI_MAX_VENUE_WEIGHT*100)}% cap"
+        f"vw-composite(x{len(quotes)}, {int(BRTI_MAX_VENUE_WEIGHT*100)}% cap"
         + (f", calib {_calib_bps:+.1f}bps" if _calib_bps else "")
         + ")"
     )
@@ -365,7 +490,9 @@ def _current_raw_composite():
     return _index_from_quotes(_fetch_venue_quotes())
 
 
-# ---------- CANDLE / WINDOW-OPEN HISTORY (klines) ----------
+# =====================================================================
+# CANDLE / WINDOW-OPEN HISTORY (klines)
+# =====================================================================
 
 def _binance_klines(symbol, interval, limit):
     url = f"{BINANCE_BASE}/api/v3/klines"
@@ -559,7 +686,9 @@ def _brti_composite_parts():
     return open_price, closes
 
 
-# ---------- SHARED SNAPSHOT ----------
+# =====================================================================
+# SHARED SNAPSHOT
+# =====================================================================
 
 def _finish_snapshot(base, ref_price, price, closes, brti_price, binance_price):
     delta = (price - ref_price) / ref_price * 100
@@ -598,14 +727,14 @@ def _finish_snapshot(base, ref_price, price, closes, brti_price, binance_price):
 
 
 def _snapshot_brti():
-    # 1) Fresh live index (parallel burst across all constituents)
+    # 1) Fresh live price (ws > direct > calibrated composite)
     price, mode, composite, direct, candle_anchor = _brti_live()
 
     # 2) Candle history (parallel across candle venues)
     open_price, closes = _brti_composite_parts()
 
-    # 3) Basis-shift the candle series onto the index level so the open,
-    #    the closes, and the live price all share one level.
+    # 3) Basis-shift the candle series onto the live price level so open,
+    #    closes, and live price all share one consistent level.
     if candle_anchor is not None:
         offset = (direct if direct is not None else price) - candle_anchor
         open_price += offset
@@ -671,7 +800,9 @@ def _seconds_to_close():
     return (300 - (time.time() % 300)) % 300
 
 
-# ---------- STAGE 1: EARLY PREDICTION ----------
+# =====================================================================
+# STAGE 1: EARLY PREDICTION
+# =====================================================================
 
 async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
     if not ALERT_CHAT_IDS:
@@ -765,7 +896,9 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Polymarket alert failed: {e}")
 
 
-# ---------- STAGE 2: 60s CONFIRMATION ----------
+# =====================================================================
+# STAGE 2: 60s CONFIRMATION
+# =====================================================================
 
 async def polymarket_confirm(context: ContextTypes.DEFAULT_TYPE):
     if not ALERT_CHAT_IDS:
@@ -835,7 +968,9 @@ async def polymarket_confirm(context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Polymarket confirm failed: {e}")
 
 
-# ---------- SELF-PERPETUATING SCHEDULER (drift-free) ----------
+# =====================================================================
+# SELF-PERPETUATING SCHEDULER (drift-free)
+# =====================================================================
 
 def _next_alert_delay():
     secs_to_close = _seconds_to_close()
@@ -855,7 +990,9 @@ def schedule_polymarket(app):
     app.job_queue.run_once(_polymarket_cycle, when=_next_alert_delay())
 
 
-# ---------- TELEGRAM COMMANDS ----------
+# =====================================================================
+# TELEGRAM COMMANDS
+# =====================================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
@@ -906,14 +1043,13 @@ async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def calibrate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/calibrate <Polymarket's displayed live price> — records the residual
-    bias vs our composite (EMA) and applies it from now on."""
+    bias vs our composite (EMA) and applies it whenever the ws is down."""
     global _calib_bps
     if not context.args:
         await update.message.reply_text(
             "Usage: /calibrate 123456.78\n"
             "Paste the exact live BTC price shown on the Polymarket game "
-            "at the moment you send it. Do it 2-3 times across a few "
-            "windows for best results."
+            "at the moment you send it. Only used when the websocket is down."
         )
         return
     try:
@@ -944,9 +1080,9 @@ async def calibrate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🎯 Calibrated. Offset now {_calib_bps:+.2f} bps "
         f"(≈{raw * _calib_bps / 10_000:+.2f}$ at current price).\n"
-        f"This window's sample was {diff_bps:+.2f} bps "
-        f"({observed - raw:+,.2f}$). Send more samples in later windows "
-        f"to tighten it."
+        f"This window's sample was {diff_bps:+.2f} bps. \n"
+        f"(Only applied as the ws-fallback price, not when the live "
+        f"websocket is up.)"
     )
 
 
@@ -968,18 +1104,19 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "1️⃣ ~3 min before close → I send a prediction "
         "(UP/DOWN/SKIP with confidence)\n"
         "2️⃣ If unsure → 60s before close I confirm or flag a flip 🚨\n\n"
-        "Resolution target: <b>CF BRTI</b> (Polymarket's feed).\n"
-        "I build it from ALL public BRTI constituent venues "
-        "(Coinbase, Kraken, Bitstamp, Gemini, itBit, Bitfinex, Binance),\n"
-        "volume-weighted with a per-venue cap, fetched in parallel bursts.\n"
-        "Got a real BRTI endpoint? Set BRTI_DIRECT_URL and I'll use it raw.\n"
-        "Any residual bias → /calibrate with Polymarket's displayed price.\n\n"
+        "Price source priority:\n"
+        "① <b>Polymarket's own live websocket</b> — tick-for-tick identical "
+        "to the game page's displayed price (chainlink 60s TWAP)\n"
+        "② Direct BRTI endpoint (if configured)\n"
+        "③ Volume-weighted 7-venue composite (optionally /calibrate'd)\n\n"
         "<i>Not financial advice.</i>",
         parse_mode="HTML",
     )
 
 
-# ---------- SUBSCRIBER PERSISTENCE (survives restarts) ----------
+# =====================================================================
+# SUBSCRIBER PERSISTENCE (survives restarts)
+# =====================================================================
 
 SUBSCRIBERS_FILE = "subscribers.txt"
 
@@ -998,10 +1135,13 @@ def load_subscribers():
         pass
 
 
-# ---------- MAIN ----------
+# =====================================================================
+# MAIN
+# =====================================================================
 
 def main():
     _load_calib()
+    _start_ws_keeper()   # Polymarket live price websocket starts here
     load_subscribers()
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 

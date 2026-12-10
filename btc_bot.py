@@ -11,6 +11,9 @@ Bitcoin Polymarket Predictor Bot
     3. Volume-weighted composite of public BRTI constituent venues
        (Coinbase, Kraken, Bitstamp, Gemini, itBit, Bitfinex, Binance),
        per-venue weight cap, optionally calibrated via /calibrate.
+- SNAPSHOT RESILIENCE: if the websocket price is fresh, the snapshot
+  survives failures of venue quotes/candles (Binance candle fallback),
+  so "brti unavailable — proxy" only happens on a total outage.
 - Binance is kept as a divergence check (it is ALSO an index input).
 """
 
@@ -65,7 +68,7 @@ BRTI_WS_SUBSCRIBE_ALTS = [
 
 WS_FRESH_MAX_AGE = 10      # ws frame fresh if received within this many secs
 WS_WATCHDOG_INTERVAL = 15   # no frames for this long -> cycle schema/reconnect
-WS_NO_FRAMES_LIMIT = 3     # after this many schema cycles on v2, drop to fallback host
+WS_NO_FRAMES_LIMIT = 3     # after this many schema cycles, switch hosts
 
 # ---- Fallback 1: direct BRTI HTTP endpoint (optional) ----
 BRTI_DIRECT_URL = os.environ.get("BRTI_DIRECT_URL", "")
@@ -227,7 +230,6 @@ def _get_ws_ticket():
 
 def _connect_url():
     """Build the socket URL for whichever host we're on right now."""
-    global _ws_host
     if _ws_host == "v2":
         try:
             ticket = _get_ws_ticket()
@@ -556,11 +558,19 @@ def _brti_direct_price():
 # =====================================================================
 
 def _brti_live():
-    """Returns (price, mode, composite_raw, direct, candle_anchor)."""
-    # Composite is always built — needed for candle anchoring + sanity checks
-    quotes = _fetch_venue_quotes()
-    composite = _index_from_quotes(quotes)
-    candle_anchor = _candle_anchor_from_quotes(quotes)
+    """Returns (price, mode, composite_raw, direct, candle_anchor).
+    Raises only if nothing at all is available."""
+    # Composite is always built when possible — needed for candle
+    # anchoring + sanity checks. Failure here is NOT fatal.
+    quotes = None
+    composite = None
+    candle_anchor = None
+    try:
+        quotes = _fetch_venue_quotes()
+        composite = _index_from_quotes(quotes)
+        candle_anchor = _candle_anchor_from_quotes(quotes)
+    except Exception as e:
+        logger.warning(f"venue quote burst failed ({e}) — ws/direct only")
 
     # 1) Polymarket's own displayed stream — tick-for-tick identical
     ws_price = _ws_fresh_price()
@@ -568,26 +578,30 @@ def _brti_live():
         mode = f"Polymarket live ws [{_ws_host}] (chainlink 60s twap)"
         return ws_price, mode, composite, ws_price, candle_anchor
 
-    logger.info("ws stale/unavailable — using fallback price source")
-
     # 2) Direct HTTP BRTI endpoint if available and sane
-    direct = _brti_direct_price()
-    if direct is not None:
-        if abs(direct - composite) / composite <= DIRECT_COMPOSITE_TOL:
-            return direct, "BRTI direct", composite, direct, candle_anchor
-        logger.warning(
-            f"BRTI direct {direct:,.2f} implausible vs composite "
-            f"{composite:,.2f} — using composite"
-        )
+    if composite is not None:
+        direct = _brti_direct_price()
+        if direct is not None:
+            if abs(direct - composite) / composite <= DIRECT_COMPOSITE_TOL:
+                return direct, "BRTI direct", composite, direct, candle_anchor
+            logger.warning(
+                f"BRTI direct {direct:,.2f} implausible vs composite "
+                f"{composite:,.2f} — using composite"
+            )
 
     # 3) Calibrated volume-weighted composite
-    calibrated = _apply_calibration(composite)
-    mode = (
-        f"vw-composite(x{len(quotes)}, {int(BRTI_MAX_VENUE_WEIGHT*100)}% cap"
-        + (f", calib {_calib_bps:+.1f}bps" if _calib_bps else "")
-        + ")"
-    )
-    return calibrated, mode, composite, None, candle_anchor
+    if composite is not None:
+        calibrated = _apply_calibration(composite)
+        mode = (
+            f"vw-composite(x{len(quotes)}, "
+            f"{int(BRTI_MAX_VENUE_WEIGHT*100)}% cap"
+            + (f", calib {_calib_bps:+.1f}bps" if _calib_bps else "")
+            + ")"
+        )
+        return calibrated, mode, composite, None, candle_anchor
+
+    # Nothing at all worked
+    raise RuntimeError("ws stale, no direct endpoint, no venue quotes")
 
 
 def _current_raw_composite():
@@ -832,18 +846,51 @@ def _finish_snapshot(base, ref_price, price, closes, brti_price, binance_price):
 
 
 def _snapshot_brti():
-    # 1) Fresh live price (ws > direct > calibrated composite)
-    price, mode, composite, direct, candle_anchor = _brti_live()
+    # ---------------------------------------------------------------
+    # 1) Live price — HARDENED: if the full _brti_live() chain fails
+    #    but the websocket has a fresh price, use it standalone.
+    # ---------------------------------------------------------------
+    try:
+        price, mode, composite, direct, candle_anchor = _brti_live()
+    except Exception as e:
+        logger.warning(f"_brti_live failed ({e}) — trying ws price standalone")
+        price = _ws_fresh_price()
+        if price is None:
+            raise  # genuinely nothing available -> proxy fallback
+        mode, composite, direct = (
+            "Polymarket live ws [standalone]", None, price,
+        )
+        candle_anchor = None
 
-    # 2) Candle history (parallel across candle venues)
-    open_price, closes = _brti_composite_parts()
-
-    # 3) Basis-shift the candle series onto the live price level so open,
-    #    closes, and live price all share one consistent level.
-    if candle_anchor is not None:
-        offset = (direct if direct is not None else price) - candle_anchor
-        open_price += offset
-        closes = [c + offset for c in closes]
+    # ---------------------------------------------------------------
+    # 2) Candle history — HARDENED: primary = USD venues; fallback =
+    #    Binance candles (basis-shifted onto the live price level).
+    # ---------------------------------------------------------------
+    try:
+        open_price, closes = _brti_composite_parts()
+        # Basis-shift onto the live price level
+        if candle_anchor is not None and candle_anchor > 0:
+            offset = (direct if direct is not None else price) - candle_anchor
+            open_price += offset
+            closes = [c + offset for c in closes]
+    except Exception as e:
+        logger.warning(f"composite parts failed ({e}) — using Binance candles")
+        try:
+            df5 = _binance_klines(SYMBOL, "5m", 1)
+            open_price = float(df5.iloc[-1]["open"])
+            df1 = _binance_klines(SYMBOL, "1m", 8)
+            closes = df1["close"].tolist()
+        except Exception as e2:
+            raise RuntimeError(f"no candle history at all: {e2}")
+        # Binance candles are on Binance's level — shift them onto the
+        # live price level so the delta is honest.
+        try:
+            bnow = _binance_price(SYMBOL)
+            offset = price - bnow
+            open_price += offset
+            closes = [c + offset for c in closes]
+        except Exception:
+            pass  # skip shift if binance spot call failed
 
     try:
         binance_price = _binance_price(SYMBOL)
@@ -952,11 +999,11 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
         if s["flip_risk"] and rec != "SKIP":
             edge += " | ⚠️ Binance↔BRTI divergence exceeds the delta — cross-feed flip risk"
 
-       _secs_left = int(_seconds_to_close())
+        secs_left = int(_seconds_to_close())
         unsure = (rec != "SKIP") and (conf < CONFIRM_THRESHOLD or s["flip_risk"])
 
         if unsure:
-            confirm_in = _secs_left - CONFIRM_AT
+            confirm_in = secs_left - CONFIRM_AT
             if confirm_in > 5:
                 context.job_queue.run_once(
                     polymarket_confirm,
@@ -966,7 +1013,7 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
 
         if rec == "SKIP":
             msg = (
-                f"🟣 <b>POLYMARKET 1️⃣ — {_secs_left//60}m{_secs_left%60:02d}s to close</b>\n"
+                f"🟣 <b>POLYMARKET 1️⃣ — {secs_left//60}m{secs_left%60:02d}s to close</b>\n"
                 f"━━━━━━━━━━━━━━━\n"
                 f"💵 ${s['price']:,.2f} | Reference: ${s['open_price']:,.2f}\n"
                 f"📊 Delta: {delta:+.4f}% | ⚡ Momentum: {momentum:+,.2f}\n\n"
@@ -979,7 +1026,7 @@ async def polymarket_alert(context: ContextTypes.DEFAULT_TYPE):
                 f"\n\n✅ <b>Confident enough — no confirmation needed.</b>"
             )
             msg = (
-                f"🟣 <b>POLYMARKET 1️⃣ — {_secs_left//60}m{_secs_left%60:02d}s to close</b>\n"
+                f"🟣 <b>POLYMARKET 1️⃣ — {secs_left//60}m{secs_left%60:02d}s to close</b>\n"
                 f"━━━━━━━━━━━━━━━\n"
                 f"💵 ${s['price']:,.2f} | Reference: ${s['open_price']:,.2f}\n"
                 f"📊 Delta: {delta:+.4f}%\n"
